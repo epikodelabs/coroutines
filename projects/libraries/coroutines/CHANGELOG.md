@@ -7,43 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.0.5] - 2026-12-23
 
-### Changed
-
-- Actor-bus dispatch no longer allocates per frame: subscriber snapshots are
-  cached, synchronous subscribers are invoked without promise wrappers
-  (promises are tracked only for thenable results), target routing avoids
-  temporary array/set copies, worker-originated envelopes receive `from` in
-  place, and actor worker posts build a single protocol envelope.
-- The actor worker runtime admits unbounded mailbox/inbox messages through the
-  synchronous channel fast path instead of a pending-sender promise per
-  message, dispatches `onmessage` synchronously, and lets synchronous behaviors
-  drain queued messages without an `await` microtask per message.
-- FIFO wait and buffer queues in channels, task groups, semaphores, barriers,
-  events, wait groups, and the worker concurrency runtime now use head-index
-  queues with lazy compaction and O(1) waiter unlinking instead of
-  `Array.prototype.shift()`/`splice()` (`Array.shift()` made large buffered
-  bursts and queued groups quadratic).
-- `select()` has allocation-light fast paths for 1–2 channel cases and skips
-  per-call shuffle/map/filter arrays, defers channel registration and
-  `AbortController` allocation until needed, and skips context abort listeners
-  for the immutable background context.
-- `withCancel()` creates the context `done` promise lazily and skips parent
-  abort listeners when derived from `background()`.
-- Worker executor submissions reuse a shared empty transfer list and take a
-  synchronous checkout fast path when an idle worker is available.
-
-### Fixed
-
-- Synchronous throws from `main.inbox.subscribe` handlers are now caught and
-  reported through the same warning path as async rejections, so one failing
-  subscriber cannot interrupt bus delivery to other subscribers or actors.
-
-### Added
-
-- Browser benchmark harness (`npm run bench` / `npm run bench:headed`) covering
-  coordination primitives, coroutine workers, payload clone vs transfer, CPU
-  pool scaling, compose/pipeline, actors, and actor-bus dispatch, with
-  Markdown/JSON reports under `bench/results/`.
+Actor-bus dispatch now avoids per-frame copies and promise wrappers, actor workers admit mailbox messages synchronously, FIFO queues in channels, groups, and synchronization primitives are O(1) amortized instead of quadratic, `select()` and `withCancel()` allocate far less, and worker submissions take a synchronous idle-worker fast path. Synchronous subscriber failures are caught like async ones, and a browser benchmark harness (`npm run bench`) was added.
 
 ## [1.0.4] - 2026-10-14
 

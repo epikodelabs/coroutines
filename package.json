@@ -12,7 +12,9 @@
     "watch": "ng build app1 --watch --configuration development",
     "test": "ng test app1",
     "test:app": "ng test app1",
-    "test:lib": "testify"
+    "test:lib": "testify",
+    "test:lib:ci": "testify --headless --browser chromium",
+    "test:install-browser": "node scripts/install-test-browser.mjs chromium"
   },
   "private": true,
   "packageManager": "npm@10.9.8",

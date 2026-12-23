@@ -1,0 +1,166 @@
+name: finalize-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag whose staged package was approved (for example, 1.0.5)
+        required: true
+        type: string
+      run_id:
+        description: Run ID of the release workflow that staged the package
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-release
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '22.22.3'
+  PACKAGE_NAME: '@epikodelabs/coroutines'
+
+jobs:
+  finalize:
+    name: Verify and create GitHub release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+      attestations: read
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Validate inputs
+        env:
+          TAG: ${{ inputs.tag }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          case "$RUN_ID" in
+            ''|*[!0-9]*)
+              echo "::error::run_id must be the numeric ID of the staging workflow run."
+              exit 1
+              ;;
+          esac
+          node -e '
+            const tag = process.argv[1].replace(/^v/, "");
+            const semver = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+            if (!semver.test(tag)) {
+              console.error(`Invalid release tag: ${process.argv[1]}`);
+              process.exit(1);
+            }
+          ' "$TAG"
+
+      - name: Check out the release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify release metadata
+        id: release-meta
+        env:
+          GITHUB_REF_TYPE: tag
+          GITHUB_REF_NAME: ${{ inputs.tag }}
+        run: node scripts/verify-release.mjs
+
+      - name: Verify the staging run matches the tag commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          RUN_SHA=$(gh run view "$RUN_ID" --json headSha --jq .headSha)
+          TAG_SHA=$(git rev-parse HEAD)
+          if [ "$RUN_SHA" != "$TAG_SHA" ]; then
+            echo "::error::Run $RUN_ID built $RUN_SHA, but tag ${{ inputs.tag }} points at $TAG_SHA."
+            exit 1
+          fi
+
+      - name: Download the staged release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          gh run download "$RUN_ID" --name coroutines-release --dir dist/release
+          gh run download "$RUN_ID" --name coroutines-attestation --dir dist/attestation
+
+      - name: Verify the downloaded checksums
+        run: cd dist/release && sha256sum -c SHA256SUMS
+
+      - name: Resolve the release tarball
+        id: tarball
+        env:
+          VERSION: ${{ steps.release-meta.outputs.version }}
+        run: |
+          TARBALL=$(ls dist/release/*.tgz)
+          EXPECTED="epikodelabs-coroutines-$VERSION.tgz"
+          if [ "$(basename "$TARBALL")" != "$EXPECTED" ]; then
+            echo "::error::The staged artifact does not match $VERSION."
+            exit 1
+          fi
+          echo "path=$TARBALL" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the approved npm release
+        env:
+          VERSION: ${{ steps.release-meta.outputs.version }}
+          TARBALL: ${{ steps.tarball.outputs.path }}
+        run: >-
+          node scripts/verify-registry.mjs
+          --verify
+          --package "$PACKAGE_NAME"
+          --version "$VERSION"
+          --tarball "$TARBALL"
+          --timeout 600
+
+      - name: Verify the GitHub build attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARBALL: ${{ steps.tarball.outputs.path }}
+        run: gh attestation verify "$TARBALL" --repo "$GITHUB_REPOSITORY"
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.release-meta.outputs.version }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG already exists; leaving its assets unchanged."
+            exit 0
+          fi
+
+          FLAGS=(--verify-tag --title "@epikodelabs/coroutines $VERSION" --generate-notes)
+          if [[ "$VERSION" == *-* ]]; then
+            FLAGS+=(--prerelease)
+          else
+            FLAGS+=(--latest)
+          fi
+
+          gh release create "$TAG" \
+            dist/release/*.tgz \
+            dist/release/SHA256SUMS \
+            dist/attestation/coroutines-attestation.json \
+            "${FLAGS[@]}"
+
+      - name: Summarize the release
+        run: |
+          {
+            echo "### GitHub release finalized"
+            echo ""
+            echo "- Package: \`$PACKAGE_NAME@${{ steps.release-meta.outputs.version }}\`"
+            echo "- Tag: \`${{ inputs.tag }}\`"
+            echo "- Verified registry bytes, registry signatures, and npm provenance."
+            echo "- Verified the GitHub build attestation for the tarball."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,262 @@
+name: release
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-*'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Stage the selected tag on npm instead of running a build-only rehearsal
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '22.22.3'
+  NPM_VERSION: '12.2.3'
+  PACKAGE_NAME: '@epikodelabs/coroutines'
+
+jobs:
+  verify:
+    name: Build and verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.release-meta.outputs.version }}
+      npm_tag: ${{ steps.release-meta.outputs.npm_tag }}
+      tarball: ${{ steps.package.outputs.tarball }}
+      integrity: ${{ steps.package.outputs.integrity }}
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Verify release metadata
+        id: release-meta
+        run: node scripts/verify-release.mjs
+
+      - name: Verify the repository is public for provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VISIBILITY=$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)
+          if [ "$VISIBILITY" != "public" ]; then
+            echo "::error::npm provenance requires a public repository; $GITHUB_REPOSITORY is $VISIBILITY."
+            exit 1
+          fi
+
+      - name: Verify the tag is on the default branch
+        if: github.ref_type == 'tag'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git fetch --no-tags origin "$DEFAULT_BRANCH"
+          git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"
+
+      - name: Pin the build timestamp to the tagged commit
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Install npm
+        run: npm install -g "npm@$NPM_VERSION"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build library
+        run: npm run build:lib
+
+      - name: Install browser binaries for testify
+        run: npm run test:install-browser
+
+      - name: Test the library in the browser
+        run: npm run test:lib:ci
+
+      - name: Pack and verify the release artifact
+        id: package
+        env:
+          RELEASE_VERSION: ${{ steps.release-meta.outputs.version }}
+        run: |
+          rm -rf dist/release
+          mkdir -p dist/release
+          npm pack ./dist/coroutines --pack-destination dist/release --json > dist/release/pack.json
+          node scripts/prepare-release.mjs
+
+      - name: Smoke-test the packed package
+        run: |
+          SMOKE_DIR="$RUNNER_TEMP/coroutines-smoke"
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR"
+          cd "$SMOKE_DIR"
+          npm init -y > /dev/null
+          npm install "$GITHUB_WORKSPACE/${{ steps.package.outputs.tarball }}" --ignore-scripts --no-audit --no-fund
+          node --input-type=module -e "const { channel } = await import('@epikodelabs/coroutines'); const ch = channel(1); if (!ch.trySend(1) || !ch.tryReceive()?.ok) throw new Error('channel export failed');"
+
+      - name: Upload the release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: coroutines-release
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 30
+
+  stage:
+    name: Stage on npm
+    needs: verify
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.stage)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: npm-publish
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Install npm
+        run: npm install -g "npm@$NPM_VERSION"
+
+      - name: Download the release artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: coroutines-release
+          path: dist/release
+
+      - name: Verify the downloaded checksums
+        run: cd dist/release && sha256sum -c SHA256SUMS
+
+      - name: Check whether this version is already published
+        id: registry
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: >-
+          node scripts/verify-registry.mjs
+          --check-existing
+          --package "$PACKAGE_NAME"
+          --version "$RELEASE_VERSION"
+          --tarball "${{ needs.verify.outputs.tarball }}"
+
+      - name: Generate GitHub build provenance
+        id: attest
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ github.workspace }}/${{ needs.verify.outputs.tarball }}
+
+      - name: Verify the artifact attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARBALL: ${{ github.workspace }}/${{ needs.verify.outputs.tarball }}
+        run: |
+          for attempt in {1..6}; do
+            if gh attestation verify "$TARBALL" --repo "$GITHUB_REPOSITORY"; then
+              exit 0
+            fi
+            echo "Attestation is not available yet (attempt $attempt of 6); retrying..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Save the Sigstore bundle
+        run: |
+          mkdir -p dist/attestation
+          cp "${{ steps.attest.outputs.bundle-path }}" dist/attestation/coroutines-attestation.json
+
+      - name: Upload the attestation bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: coroutines-attestation
+          path: dist/attestation/coroutines-attestation.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Stage the release on npm
+        id: stage
+        if: steps.registry.outputs.already_published != 'true'
+        env:
+          NPM_TAG: ${{ needs.verify.outputs.npm_tag }}
+        run: |
+          set -o pipefail
+          npm stage publish "${{ needs.verify.outputs.tarball }}" \
+            --access public \
+            --tag "$NPM_TAG" \
+            --provenance 2>&1 | tee "$RUNNER_TEMP/coroutines-stage.log"
+
+      - name: Summarize the staged release
+        if: always()
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TAG: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+          ALREADY_PUBLISHED: ${{ steps.registry.outputs.already_published }}
+          STAGE_OUTCOME: ${{ steps.stage.outcome }}
+          STAGE_LOG: ${{ runner.temp }}/coroutines-stage.log
+        run: |
+          {
+            echo "### npm staged release"
+            echo ""
+            echo "- Package: \`$PACKAGE_NAME@$VERSION\`"
+            echo "- Tag: \`$TAG\`"
+            echo "- Staging run ID: \`$RUN_ID\`"
+            echo ""
+
+            if [ "$ALREADY_PUBLISHED" = "true" ]; then
+              echo "This version is already published. No new stage was created."
+              echo ""
+              echo "Run the **finalize-release** workflow with tag \`$TAG\` and run ID \`$RUN_ID\`."
+            elif [ "$STAGE_OUTCOME" = "success" ]; then
+              echo "The package is **staged and not yet public**. A maintainer must approve it:"
+              echo ""
+              echo "1. Review it in npmjs.com under **Staged Packages**, or run \`npm stage list\` and \`npm stage view <stage-id>\`."
+              echo "2. Approve it with 2FA: \`npm stage approve <stage-id>\` or the npmjs.com Approve button."
+              echo "3. Run the **finalize-release** workflow with tag \`$TAG\` and run ID \`$RUN_ID\`."
+            else
+              echo "Staging did not complete. Review the npm output below, fix the cause, and re-run the workflow."
+            fi
+
+            echo ""
+            echo "<details><summary>npm stage publish output</summary>"
+            echo ""
+            echo '```'
+            if [ -n "$STAGE_LOG" ] && [ -f "$STAGE_LOG" ]; then
+              cat "$STAGE_LOG"
+            else
+              echo "(no staging output)"
+            fi
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
