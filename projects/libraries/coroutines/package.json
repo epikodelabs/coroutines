@@ -1,6 +1,6 @@
 {
   "name": "@epikodelabs/coroutines",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Structured concurrency in your browser: coroutines, channels, select, actors, and supervision on web workers.",
   "keywords": [
     "coroutines",

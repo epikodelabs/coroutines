@@ -5,7 +5,7 @@ All notable changes to `@epikodelabs/coroutines` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.5] - 2026-12-23
+## [1.0.6] - 2026-12-23
 
 Actor-bus dispatch now avoids per-frame copies and promise wrappers, actor workers admit mailbox messages synchronously, FIFO queues in channels, groups, and synchronization primitives are O(1) amortized instead of quadratic, `select()` and `withCancel()` allocate far less, and worker submissions take a synchronous idle-worker fast path. Synchronous subscriber failures are caught like async ones, an optional application-supplied `MessageCodec` can encode worker messages without adding a codec dependency, and a browser benchmark harness (`npm run bench`) was added.
 
