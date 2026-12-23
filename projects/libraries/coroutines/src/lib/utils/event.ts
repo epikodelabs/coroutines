@@ -1,4 +1,5 @@
 import { createAbortError } from "./context";
+import { Queue } from "./queue";
 
 /**
  * Stateful broadcast signal for coordinating concurrent work.
@@ -49,7 +50,7 @@ export function event(initiallySet = false): ConcurrencyEvent {
   }
 
   let isSet = initiallySet;
-  const waiters: EventWaiter[] = [];
+  const waiters = new Queue<EventWaiter>();
 
   const cleanup = (waiter: EventWaiter): void => {
     if (waiter.signal && waiter.abort) {
@@ -63,7 +64,7 @@ export function event(initiallySet = false): ConcurrencyEvent {
     }
 
     isSet = true;
-    const released = waiters.splice(0, waiters.length);
+    const released = waiters.drain();
     for (const waiter of released) {
       cleanup(waiter);
       waiter.resolve();
@@ -88,12 +89,10 @@ export function event(initiallySet = false): ConcurrencyEvent {
 
       if (signal) {
         waiter.abort = () => {
-          const index = waiters.indexOf(waiter);
-          if (index < 0) {
+          if (!waiters.remove(waiter)) {
             return;
           }
 
-          waiters.splice(index, 1);
           cleanup(waiter);
           reject(createAbortError(signal));
         };
@@ -106,9 +105,7 @@ export function event(initiallySet = false): ConcurrencyEvent {
       // event itself may be set by re-entrant code while the waiter is being
       // registered. Re-checking here keeps registration state deterministic.
       if (isSet) {
-        const index = waiters.indexOf(waiter);
-        if (index >= 0) {
-          waiters.splice(index, 1);
+        if (waiters.remove(waiter)) {
           cleanup(waiter);
           resolve();
         }

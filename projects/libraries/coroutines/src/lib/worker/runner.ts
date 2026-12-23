@@ -286,7 +286,7 @@ export function createTaskRunner<T, R>({
     }
   };
 
-  const checkoutWorker = async (signal?: AbortSignal): Promise<Worker> => {
+  const checkoutWorker = (signal?: AbortSignal): Worker | Promise<Worker> => {
     if (signal?.aborted) throw createAbortError(signal);
     if (lifecycle === "finalizing" || isFinalized) {
       throw createFinalizedQueuedError();
@@ -421,7 +421,8 @@ export function createTaskRunner<T, R>({
 
     admittedRuns += 1;
     try {
-      const worker = await checkoutWorker(signal);
+      const checkout = checkoutWorker(signal);
+      const worker = checkout instanceof Promise ? await checkout : checkout;
       try {
         return await submitTask(worker, value, signal, transfer);
       } finally {

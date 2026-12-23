@@ -181,16 +181,17 @@ export const operation = <T>(
   name?: string
 ): SelectOperationCase<T> => ({ op: "operation", run, name });
 
+
 /**
- * Fisher-Yates shuffle for randomizing select case evaluation order.
+ * Fisher-Yates shuffle in place for randomizing select case order.
  */
-function shuffledIndices(length: number): number[] {
-  const indices = Array.from({ length }, (_, i) => i);
-  for (let i = length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [indices[i], indices[j]] = [indices[j], indices[i]];
+function shuffleInPlace<T>(values: T[]): void {
+  for (let index = values.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(Math.random() * (index + 1));
+    const swap = values[index];
+    values[index] = values[swapIndex];
+    values[swapIndex] = swap;
   }
-  return indices;
 }
 
 /**
@@ -206,40 +207,86 @@ function shuffledIndices(length: number): number[] {
  * @param ctx A cancellation context. Defaults to `background()`.
  * @returns A `SelectResult` describing which case was chosen and its value.
  */
-export async function select<T = any>(cases: SelectCase<T>[], ctx: Context = background()): Promise<SelectResult<T>> {
+export async function select<T = any>(
+  cases: SelectCase<T>[],
+  ctx: Context = background()
+): Promise<SelectResult<T>> {
   if (ctx.signal.aborted) throw createAbortError(ctx.signal);
-  if (cases.length === 0) {
+  const count = cases.length;
+  if (count === 0) {
     throw new RangeError("select requires at least one case");
   }
 
-  const defaultIndices = cases
-    .map((item, index) => item.op === "default" ? index : -1)
-    .filter((index) => index >= 0);
-  if (defaultIndices.length > 1) {
-    throw new RangeError("select accepts at most one default case");
-  }
-  const defaultIndex = defaultIndices[0] ?? -1;
-  const channelIndices = cases
-    .map((item, i) => ({ item, i }))
-    .filter(({ item }) => item.op === "receive" || item.op === "send")
-    .map(({ i }) => i);
-  const randomChannelOrder = shuffledIndices(channelIndices.length).map((j) => channelIndices[j]);
+  let defaultIndex = -1;
+  let firstChannelIndex = -1;
+  let secondChannelIndex = -1;
+  let channelIndices: number[] | undefined;
+  let channelCount = 0;
 
-  // Fast path: channel readiness can be observed without starting any work.
-  for (const index of randomChannelOrder) {
+  for (let index = 0; index < count; index += 1) {
+    const item = cases[index];
+    if (item.op === "default") {
+      if (defaultIndex >= 0) {
+        throw new RangeError("select accepts at most one default case");
+      }
+      defaultIndex = index;
+    } else if (item.op === "receive" || item.op === "send") {
+      channelCount += 1;
+      if (channelCount === 1) {
+        firstChannelIndex = index;
+      } else if (channelCount === 2) {
+        secondChannelIndex = index;
+      } else {
+        if (channelIndices === undefined) {
+          channelIndices = [firstChannelIndex, secondChannelIndex];
+        }
+        channelIndices.push(index);
+      }
+    }
+  }
+
+  const tryReady = (index: number): SelectResult<T> | undefined => {
     const item = cases[index];
     if (item.op === "receive") {
       const result = item.channel.tryReceive();
       if (result) {
-        return { index, case: item, op: item.op, name: item.name, value: result.value, ok: result.ok };
+        return {
+          index,
+          case: item,
+          op: item.op,
+          name: item.name,
+          value: result.value,
+          ok: result.ok,
+        };
       }
-    } else if (item.op === "send") {
+      return undefined;
+    }
+    if (item.op === "send") {
       if (item.channel.closed) {
         throw new ChannelClosedError();
       }
       if (item.channel.trySend(item.value)) {
         return { index, case: item, op: item.op, name: item.name, ok: true };
       }
+    }
+    return undefined;
+  };
+
+  // Fast path: channel readiness can be observed without starting any work.
+  if (channelCount === 1) {
+    const ready = tryReady(firstChannelIndex);
+    if (ready) return ready;
+  } else if (channelCount === 2) {
+    const first = Math.random() < 0.5 ? firstChannelIndex : secondChannelIndex;
+    const second = first === firstChannelIndex ? secondChannelIndex : firstChannelIndex;
+    const ready = tryReady(first) ?? tryReady(second);
+    if (ready) return ready;
+  } else if (channelCount > 2) {
+    const order = channelIndices!;
+    shuffleInPlace(order);
+    for (const index of order) {
+      const ready = tryReady(index);
+      if (ready) return ready;
     }
   }
 
@@ -251,20 +298,35 @@ export async function select<T = any>(cases: SelectCase<T>[], ctx: Context = bac
     return { index: defaultIndex, case: item, op: item.op, name: item.name, ok: true };
   }
 
-  const contenders = cases
-    .map((item, i) => ({ item, i }))
-    .filter(({ item }) => item.op !== "default");
-  const randomOrder = shuffledIndices(contenders.length).map((j) => contenders[j].i);
-  const selectId = Symbol("coroutines.select");
+  let randomOrder: number[];
+  if (count === 1) {
+    randomOrder = [0];
+  } else {
+    randomOrder = [];
+    for (let index = 0; index < count; index += 1) {
+      if (cases[index].op !== "default") randomOrder.push(index);
+    }
+    shuffleInPlace(randomOrder);
+  }
+
+  const isBackgroundContext = ctx === background();
   let settled = false;
   let winnerIndex = -1;
   const cleanupFns: Array<() => void> = [];
-  const operationControllers = new Map<number, AbortController>();
+  let operationStarts:
+    | Array<{
+        index: number;
+        item: SelectOperationCase<T>;
+        controller: AbortController;
+      }>
+    | undefined;
+  let registration: SelectRegistration<T> | undefined;
 
   const abortLosingOperations = (reason: unknown) => {
-    for (const [index, controller] of operationControllers) {
-      if (index !== winnerIndex && !controller.signal.aborted) {
-        controller.abort(reason);
+    if (operationStarts === undefined) return;
+    for (const entry of operationStarts) {
+      if (entry.index !== winnerIndex && !entry.controller.signal.aborted) {
+        entry.controller.abort(reason);
       }
     }
   };
@@ -290,44 +352,42 @@ export async function select<T = any>(cases: SelectCase<T>[], ctx: Context = bac
       };
 
       // One registration coordinates all channel contenders for this select call.
-      const registration: SelectRegistration<T> = {
-        id: selectId,
-        isSettled: () => settled,
-        settle: (outcome) =>
-          settle({
-            index: outcome.index,
-            case: outcome.caseRef as SelectCase<T>,
-            op: outcome.op,
-            name: outcome.name,
-            value: outcome.value,
-            ok: outcome.ok,
-          }),
-        reject: (error) => rejectSelection(error),
+      // It is built lazily so operation-only selects do not pay for it.
+      const getRegistration = (): SelectRegistration<T> => {
+        if (registration === undefined) {
+          registration = {
+            id: Symbol("coroutines.select"),
+            isSettled: () => settled,
+            settle: (outcome) =>
+              settle({
+                index: outcome.index,
+                case: outcome.caseRef as SelectCase<T>,
+                op: outcome.op,
+                name: outcome.name,
+                value: outcome.value,
+                ok: outcome.ok,
+              }),
+            reject: (error) => rejectSelection(error),
+          };
+        }
+        return registration;
       };
 
-      const onContextAbort = () => {
-        rejectSelection(createAbortError(ctx.signal));
-      };
+      if (!isBackgroundContext) {
+        const onContextAbort = () => {
+          rejectSelection(createAbortError(ctx.signal));
+        };
+        ctx.signal.addEventListener("abort", onContextAbort, { once: true });
+        cleanupFns.push(() => ctx.signal.removeEventListener("abort", onContextAbort));
+      }
 
-      ctx.signal.addEventListener("abort", onContextAbort, { once: true });
-      cleanupFns.push(() => ctx.signal.removeEventListener("abort", onContextAbort));
-
-      const operationStarts: Array<{
-        index: number;
-        item: SelectOperationCase<T>;
-        controller: AbortController;
-      }> = [];
-
-      // Phase 1: register every channel contender and allocate every operation
-      // controller before any operation result is allowed to settle selection.
       for (const index of randomOrder) {
         if (settled) break;
 
         const item = cases[index];
         if (item.op === "operation") {
           const controller = new AbortController();
-          operationControllers.set(index, controller);
-          operationStarts.push({ index, item, controller });
+          (operationStarts ??= []).push({ index, item, controller });
           continue;
         }
 
@@ -343,76 +403,80 @@ export async function select<T = any>(cases: SelectCase<T>[], ctx: Context = bac
         }
 
         const meta = { index, caseRef: item, name: item.name };
+        const activeRegistration = getRegistration();
         const unregister =
           item.op === "receive"
-            ? internals.registerSelectReceive(registration, meta)
-            : internals.registerSelectSend(item.value, registration, meta);
+            ? internals.registerSelectReceive(activeRegistration, meta)
+            : internals.registerSelectSend(item.value, activeRegistration, meta);
         cleanupFns.push(unregister);
       }
 
       if (settled) return;
 
-      void Promise.resolve().then(() => {
-        if (settled) {
-          return;
-        }
-        if (ctx.signal.aborted) {
-          rejectSelection(createAbortError(ctx.signal));
-          return;
-        }
-
-        type StartedOperation = {
-          index: number;
-          item: SelectOperationCase<T>;
-          promise: Promise<T>;
-        };
-
-        // Phase 2: invoke every operation before observing any completion. This
-        // guarantees that a synchronous failure in one contender still has real
-        // started siblings to cancel.
-        const startedOperations: StartedOperation[] = operationStarts.map(
-          ({ index, item, controller }) => {
-            try {
-              return {
-                index,
-                item,
-                promise: Promise.resolve(item.run(controller.signal)),
-              };
-            } catch (error) {
-              return {
-                index,
-                item,
-                promise: Promise.reject(error),
-              };
-            }
+      if (operationStarts !== undefined && operationStarts.length > 0) {
+        const starts = operationStarts;
+        void Promise.resolve().then(() => {
+          if (settled) {
+            return;
           }
-        );
+          if (ctx.signal.aborted) {
+            rejectSelection(createAbortError(ctx.signal));
+            return;
+          }
 
-        // Phase 3: observe operation completion/failure only after all contenders
-        // have started.
-        for (const { index, item, promise } of startedOperations) {
-          void promise.then(
-            (value) => {
-              settle({
-                index,
-                case: item,
-                op: item.op,
-                name: item.name,
-                value,
-                ok: true,
-              });
-            },
-            (error) => {
-              rejectSelection(
-                error instanceof Error
-                  ? error
-                  : new Error(error ? String(error) : "select operation failed"),
-                index
-              );
+          type StartedOperation = {
+            index: number;
+            item: SelectOperationCase<T>;
+            promise: Promise<T>;
+          };
+
+          // Phase 2: invoke every operation before observing any completion. This
+          // guarantees that a synchronous failure in one contender still has real
+          // started siblings to cancel.
+          const startedOperations: StartedOperation[] = starts.map(
+            ({ index, item, controller }) => {
+              try {
+                return {
+                  index,
+                  item,
+                  promise: Promise.resolve(item.run(controller.signal)),
+                };
+              } catch (error) {
+                return {
+                  index,
+                  item,
+                  promise: Promise.reject(error),
+                };
+              }
             }
           );
-        }
-      });
+
+          // Phase 3: observe operation completion/failure only after all contenders
+          // have started.
+          for (const { index, item, promise } of startedOperations) {
+            void promise.then(
+              (value) => {
+                settle({
+                  index,
+                  case: item,
+                  op: item.op,
+                  name: item.name,
+                  value,
+                  ok: true,
+                });
+              },
+              (error) => {
+                rejectSelection(
+                  error instanceof Error
+                    ? error
+                    : new Error(error ? String(error) : "select operation failed"),
+                  index
+                );
+              }
+            );
+          }
+        });
+      }
     });
   } finally {
     while (cleanupFns.length > 0) {

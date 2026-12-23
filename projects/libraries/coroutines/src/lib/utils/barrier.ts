@@ -1,4 +1,5 @@
 import { createAbortError } from "./context";
+import { Queue } from "./queue";
 
 /**
  * Reusable synchronization barrier for phased concurrent work.
@@ -39,7 +40,7 @@ export function barrier(participants: number): Barrier {
     throw new RangeError("barrier participants must be a positive integer");
   }
 
-  let waiters: BarrierWaiter[] = [];
+  const waiters = new Queue<BarrierWaiter>();
 
   const cleanup = (waiter: BarrierWaiter): void => {
     if (waiter.signal && waiter.abort) {
@@ -48,8 +49,7 @@ export function barrier(participants: number): Barrier {
   };
 
   const releaseGeneration = (): void => {
-    const completed = waiters;
-    waiters = [];
+    const completed = waiters.drain();
 
     for (const waiter of completed) {
       cleanup(waiter);
@@ -67,12 +67,10 @@ export function barrier(participants: number): Barrier {
 
       if (signal) {
         waiter.abort = () => {
-          const index = waiters.indexOf(waiter);
-          if (index < 0) {
+          if (!waiters.remove(waiter)) {
             return;
           }
 
-          waiters.splice(index, 1);
           cleanup(waiter);
           reject(createAbortError(signal));
         };

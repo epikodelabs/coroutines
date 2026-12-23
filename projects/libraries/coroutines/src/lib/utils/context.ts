@@ -42,17 +42,28 @@ export const createAbortError = (signal?: AbortSignal): Error => {
 
 const createContext = (controller: AbortController): Context => {
   const signal = controller.signal;
-  const done = new Promise<void>((resolve) => {
-    if (signal.aborted) {
-      resolve();
-    } else {
-      signal.addEventListener("abort", () => resolve(), { once: true });
+  let done: Promise<void> | undefined;
+
+  // Create the completion promise only when observed: most child contexts are
+  // cancelled or discarded without anyone awaiting `.done`.
+  const getDone = (): Promise<void> => {
+    if (done === undefined) {
+      done = new Promise<void>((resolve) => {
+        if (signal.aborted) {
+          resolve();
+        } else {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        }
+      });
     }
-  });
+    return done;
+  };
 
   return {
     signal,
-    done,
+    get done() {
+      return getDone();
+    },
     get reason() {
       return signal.reason;
     },
@@ -80,15 +91,21 @@ export function withCancel(parent: Context = background()): [Context, Cancel] {
   const onParentAbort = () =>
     controller.abort(parent.reason ?? new ContextCancelledError());
 
-  if (parent.signal.aborted) {
-    onParentAbort();
-  } else {
-    parent.signal.addEventListener("abort", onParentAbort, { once: true });
+  // The background context never aborts, so no listener is needed.
+  const tracksParent = parent !== backgroundContext;
+  if (tracksParent) {
+    if (parent.signal.aborted) {
+      onParentAbort();
+    } else {
+      parent.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
   }
 
   const ctx = createContext(controller);
   const cancel: Cancel = (reason = new ContextCancelledError()) => {
-    parent.signal.removeEventListener("abort", onParentAbort);
+    if (tracksParent) {
+      parent.signal.removeEventListener("abort", onParentAbort);
+    }
     if (!controller.signal.aborted) controller.abort(reason);
   };
 

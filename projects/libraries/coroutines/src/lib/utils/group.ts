@@ -1,4 +1,5 @@
 import { createAbortError, ContextCancelledError } from "./context";
+import { Queue } from "./queue";
 import { createDefinitionExecutor, isCoroutineDefinition } from "../worker/definition";
 import type { Coroutine, Executor, ExecutorOptions } from "../worker/types";
 import type { TaskRunControl } from "./transfer";
@@ -175,7 +176,7 @@ function createGroup(
 
   const controller = new AbortController();
   const limit = concurrency ?? Number.POSITIVE_INFINITY;
-  const queue: QueuedChild[] = [];
+  const queue = new Queue<QueuedChild>();
   const waiters: GroupWaiter[] = [];
   const outcomes: Array<GroupOutcome | undefined> = [];
   const executors: Executor[] = [];
@@ -248,7 +249,7 @@ function createGroup(
     if (queue.length === 0) return;
 
     const reason = normalizeError(controller.signal.reason);
-    const cancelled = queue.splice(0, queue.length);
+    const cancelled = queue.drain();
     for (const child of cancelled) {
       outcomes[child.outcomeIndex] = { status: "cancelled", reason };
       child.reject(reason);

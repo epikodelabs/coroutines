@@ -28,15 +28,123 @@ const __createAbortError = (signal) => {
 
 const __channelInternals = Symbol("coroutines.channelInternals");
 
+class __Queue {
+  constructor() {
+    this.items = [];
+    this.head = 0;
+    this.count = 0;
+    this.removed = undefined;
+  }
+  get length() {
+    return this.count;
+  }
+  push(value) {
+    this.items.push(value);
+    this.count += 1;
+  }
+  shift() {
+    const items = this.items;
+    if (this.count === 0) {
+      if (items.length !== 0) {
+        items.length = 0;
+        this.head = 0;
+        if (this.removed !== undefined) this.removed.clear();
+      }
+      return undefined;
+    }
+    if (this.count === 1 && this.head === 0 && items.length === 1 && this.removed === undefined) {
+      const value = items[0];
+      items.length = 0;
+      this.count = 0;
+      return value;
+    }
+    let index = this.head;
+    if (this.removed !== undefined) {
+      while (this.removed.has(index)) {
+        this.removed.delete(index);
+        index += 1;
+      }
+    }
+    const value = items[index];
+    this.head = index + 1;
+    this.count -= 1;
+    if (this.count === 0) {
+      items.length = 0;
+      this.head = 0;
+      if (this.removed !== undefined) this.removed.clear();
+    } else if (this.head > 64 && this.head * 2 >= items.length) {
+      this.compact();
+    }
+    return value;
+  }
+  remove(value) {
+    const items = this.items;
+    const removed = this.removed;
+    for (let index = this.head; index < items.length; index += 1) {
+      if (removed !== undefined && removed.has(index)) continue;
+      if (items[index] === value) {
+        if (this.removed === undefined) this.removed = new Set();
+        this.removed.add(index);
+        this.count -= 1;
+        if (this.count === 0) {
+          items.length = 0;
+          this.head = 0;
+          if (this.removed !== undefined) this.removed.clear();
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+  drain() {
+    if (this.count === 0) {
+      if (this.items.length !== 0) {
+        this.items.length = 0;
+        this.head = 0;
+        if (this.removed !== undefined) this.removed.clear();
+      }
+      return [];
+    }
+    const result = [];
+    const items = this.items;
+    const removed = this.removed;
+    for (let index = this.head; index < items.length; index += 1) {
+      if (removed !== undefined && removed.has(index)) continue;
+      result.push(items[index]);
+    }
+    this.items = [];
+    this.head = 0;
+    this.count = 0;
+    if (this.removed !== undefined) this.removed.clear();
+    return result;
+  }
+  compact() {
+    const items = this.items;
+    this.items = items.slice(this.head);
+    if (this.removed !== undefined) {
+      const shifted = new Set();
+      for (const index of this.removed) {
+        if (index >= this.head) shifted.add(index - this.head);
+      }
+      this.removed = shifted.size > 0 ? shifted : undefined;
+    }
+    this.head = 0;
+  }
+}
+
 const __channel = (capacity = 0) => {
   if (!Number.isInteger(capacity) || capacity < 0) {
     throw new RangeError("channel capacity must be a non-negative integer");
   }
 
-  const buffer = [];
-  const receivers = [];
-  const senders = [];
+  const buffer = new __Queue();
   let isClosed = false;
+  let receiverHead = null;
+  let receiverTail = null;
+  let receiverCount = 0;
+  let senderHead = null;
+  let senderTail = null;
+  let senderCount = 0;
 
   const cleanupReceiver = (receiver) => {
     if (receiver.signal && receiver.abort) {
@@ -50,15 +158,89 @@ const __channel = (capacity = 0) => {
     }
   };
 
+  const pushReceiver = (receiver) => {
+    receiver.prev = receiverTail;
+    receiver.next = null;
+    receiver.linked = true;
+    if (receiverTail) {
+      receiverTail.next = receiver;
+    } else {
+      receiverHead = receiver;
+    }
+    receiverTail = receiver;
+    receiverCount += 1;
+  };
+
+  const unlinkReceiver = (receiver) => {
+    if (!receiver.linked) return;
+    receiver.linked = false;
+    if (receiver.prev) {
+      receiver.prev.next = receiver.next;
+    } else {
+      receiverHead = receiver.next || null;
+    }
+    if (receiver.next) {
+      receiver.next.prev = receiver.prev;
+    } else {
+      receiverTail = receiver.prev || null;
+    }
+    receiver.prev = null;
+    receiver.next = null;
+    receiverCount -= 1;
+  };
+
+  const shiftReceiver = () => {
+    const receiver = receiverHead;
+    if (!receiver) return undefined;
+    unlinkReceiver(receiver);
+    return receiver;
+  };
+
+  const pushSender = (sender) => {
+    sender.prev = senderTail;
+    sender.next = null;
+    sender.linked = true;
+    if (senderTail) {
+      senderTail.next = sender;
+    } else {
+      senderHead = sender;
+    }
+    senderTail = sender;
+    senderCount += 1;
+  };
+
+  const unlinkSender = (sender) => {
+    if (!sender.linked) return;
+    sender.linked = false;
+    if (sender.prev) {
+      sender.prev.next = sender.next;
+    } else {
+      senderHead = sender.next || null;
+    }
+    if (sender.next) {
+      sender.next.prev = sender.prev;
+    } else {
+      senderTail = sender.prev || null;
+    }
+    sender.prev = null;
+    sender.next = null;
+    senderCount -= 1;
+  };
+
+  const shiftSender = () => {
+    const sender = senderHead;
+    if (!sender) return undefined;
+    unlinkSender(sender);
+    return sender;
+  };
+
   const removeReceiver = (receiver) => {
-    const index = receivers.indexOf(receiver);
-    if (index >= 0) receivers.splice(index, 1);
+    unlinkReceiver(receiver);
     cleanupReceiver(receiver);
   };
 
   const removeSender = (sender) => {
-    const index = senders.indexOf(sender);
-    if (index >= 0) senders.splice(index, 1);
+    unlinkSender(sender);
     cleanupSender(sender);
   };
 
@@ -85,27 +267,29 @@ const __channel = (capacity = 0) => {
     waiter.select.registration.reject(error);
 
   const tryDispatchToWaitingReceiver = (value, senderSelectId) => {
-    for (let index = 0; index < receivers.length; index++) {
-      const receiver = receivers[index];
+    let receiver = receiverHead;
+    while (receiver) {
+      const next = receiver.next || null;
       const receiverSelectId = receiver.select?.registration.id;
 
       if (receiver.select?.registration.isSettled()) {
-        receivers.splice(index, 1);
+        unlinkReceiver(receiver);
         cleanupReceiver(receiver);
-        index -= 1;
+        receiver = next;
         continue;
       }
 
       if (senderSelectId && receiverSelectId === senderSelectId) {
+        receiver = next;
         continue;
       }
 
-      receivers.splice(index, 1);
+      unlinkReceiver(receiver);
       cleanupReceiver(receiver);
 
       if (receiver.select) {
         if (!settleSelectedReceive(receiver, value, true)) {
-          index -= 1;
+          receiver = next;
           continue;
         }
       } else {
@@ -119,27 +303,29 @@ const __channel = (capacity = 0) => {
   };
 
   const tryAcquireFromWaitingSender = (receiverSelectId) => {
-    for (let index = 0; index < senders.length; index++) {
-      const sender = senders[index];
+    let sender = senderHead;
+    while (sender) {
+      const next = sender.next || null;
       const senderSelectId = sender.select?.registration.id;
 
       if (sender.select?.registration.isSettled()) {
-        senders.splice(index, 1);
+        unlinkSender(sender);
         cleanupSender(sender);
-        index -= 1;
+        sender = next;
         continue;
       }
 
       if (receiverSelectId && senderSelectId === receiverSelectId) {
+        sender = next;
         continue;
       }
 
-      senders.splice(index, 1);
+      unlinkSender(sender);
       cleanupSender(sender);
 
       if (sender.select) {
         if (!settleSelectedSend(sender)) {
-          index -= 1;
+          sender = next;
           continue;
         }
       } else {
@@ -157,22 +343,23 @@ const __channel = (capacity = 0) => {
   };
 
   const tryBufferWaitingSender = () => {
-    for (let index = 0; index < senders.length; index++) {
-      const sender = senders[index];
+    let sender = senderHead;
+    while (sender) {
+      const next = sender.next || null;
 
       if (sender.select?.registration.isSettled()) {
-        senders.splice(index, 1);
+        unlinkSender(sender);
         cleanupSender(sender);
-        index -= 1;
+        sender = next;
         continue;
       }
 
-      senders.splice(index, 1);
+      unlinkSender(sender);
       cleanupSender(sender);
 
       if (sender.select) {
         if (!settleSelectedSend(sender)) {
-          index -= 1;
+          sender = next;
           continue;
         }
       } else {
@@ -187,27 +374,29 @@ const __channel = (capacity = 0) => {
   };
 
   const tryPairWaitingSenderToReceiver = () => {
-    for (let index = 0; index < senders.length; index++) {
-      const sender = senders[index];
+    let sender = senderHead;
+    while (sender) {
+      const next = sender.next || null;
       const senderSelectId = sender.select?.registration.id;
 
       if (sender.select?.registration.isSettled()) {
-        senders.splice(index, 1);
+        unlinkSender(sender);
         cleanupSender(sender);
-        index -= 1;
+        sender = next;
         continue;
       }
 
       if (!tryDispatchToWaitingReceiver(sender.value, senderSelectId)) {
+        sender = next;
         continue;
       }
 
-      senders.splice(index, 1);
+      unlinkSender(sender);
       cleanupSender(sender);
 
       if (sender.select) {
         if (!settleSelectedSend(sender)) {
-          index -= 1;
+          sender = next;
           continue;
         }
       } else {
@@ -221,8 +410,8 @@ const __channel = (capacity = 0) => {
   };
 
   const flushSenders = () => {
-    while (senders.length > 0) {
-      if (receivers.length > 0) {
+    while (senderCount > 0) {
+      if (receiverCount > 0) {
         if (!tryPairWaitingSenderToReceiver()) {
           break;
         }
@@ -262,9 +451,22 @@ const __channel = (capacity = 0) => {
         };
         signal.addEventListener("abort", sender.abort, { once: true });
       }
-      senders.push(sender);
+      pushSender(sender);
     });
   };
+
+  const waitForReceiver = (signal) =>
+    new Promise((resolve, reject) => {
+      const receiver = { resolve, reject, signal };
+      if (signal) {
+        receiver.abort = () => {
+          removeReceiver(receiver);
+          reject(__createAbortError(signal));
+        };
+        signal.addEventListener("abort", receiver.abort, { once: true });
+      }
+      pushReceiver(receiver);
+    });
 
   const receiveValue = (signal) => {
     if (buffer.length > 0) {
@@ -284,17 +486,28 @@ const __channel = (capacity = 0) => {
 
     if (signal?.aborted) return Promise.reject(__createAbortError(signal));
 
-    return new Promise((resolve, reject) => {
-      const receiver = { resolve, reject, signal };
-      if (signal) {
-        receiver.abort = () => {
-          removeReceiver(receiver);
-          reject(__createAbortError(signal));
-        };
-        signal.addEventListener("abort", receiver.abort, { once: true });
-      }
-      receivers.push(receiver);
-    });
+    return waitForReceiver(signal);
+  };
+
+  const receiveBuffered = async (signal) => {
+    if (buffer.length > 0) {
+      const value = buffer.shift();
+      flushSenders();
+      return { ok: true, value };
+    }
+
+    const matchedSender = tryAcquireFromWaitingSender();
+    if (matchedSender) {
+      return matchedSender;
+    }
+
+    if (isClosed) {
+      return { ok: false, value: undefined };
+    }
+
+    if (signal?.aborted) throw __createAbortError(signal);
+
+    return waitForReceiver(signal);
   };
 
   return {
@@ -308,9 +521,7 @@ const __channel = (capacity = 0) => {
       return isClosed;
     },
     send: sendValue,
-    async receive(signal) {
-      return receiveValue(signal);
-    },
+    receive: capacity === 0 ? receiveValue : receiveBuffered,
     trySend(value) {
       if (isClosed) return false;
       if (tryDispatchToWaitingReceiver(value)) {
@@ -339,8 +550,8 @@ const __channel = (capacity = 0) => {
       if (isClosed) return;
       isClosed = true;
 
-      while (receivers.length > 0) {
-        const receiver = receivers.shift();
+      while (receiverHead) {
+        const receiver = shiftReceiver();
         cleanupReceiver(receiver);
         if (receiver.select) {
           settleSelectedReceive(receiver, undefined, false);
@@ -349,8 +560,8 @@ const __channel = (capacity = 0) => {
         }
       }
 
-      while (senders.length > 0) {
-        const sender = senders.shift();
+      while (senderHead) {
+        const sender = shiftSender();
         cleanupSender(sender);
         const error = new __channelClosedError();
         if (sender.select) {
@@ -382,7 +593,7 @@ const __channel = (capacity = 0) => {
           reject() {},
           select: { registration, meta },
         };
-        receivers.push(receiver);
+        pushReceiver(receiver);
         flushSenders();
         return () => removeReceiver(receiver);
       },
@@ -402,7 +613,7 @@ const __channel = (capacity = 0) => {
           reject() {},
           select: { registration, meta },
         };
-        senders.push(sender);
+        pushSender(sender);
         flushSenders();
         return () => removeSender(sender);
       },
@@ -419,17 +630,25 @@ const __channel = (capacity = 0) => {
 
 const __createContext = (controller) => {
   const signal = controller.signal;
-  const done = new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve();
-    } else {
-      signal.addEventListener("abort", () => resolve(), { once: true });
+  let done;
+  const getDone = () => {
+    if (done === undefined) {
+      done = new Promise((resolve) => {
+        if (signal.aborted) {
+          resolve();
+        } else {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        }
+      });
     }
-  });
+    return done;
+  };
 
   return {
     signal,
-    done,
+    get done() {
+      return getDone();
+    },
     get reason() {
       return signal.reason;
     },
@@ -445,15 +664,20 @@ const __withCancel = (parent = __background()) => {
   const onParentAbort = () =>
     controller.abort(parent.reason ?? new __contextCancelledError());
 
-  if (parent.signal.aborted) {
-    onParentAbort();
-  } else {
-    parent.signal.addEventListener("abort", onParentAbort, { once: true });
+  const tracksParent = parent !== __backgroundContext;
+  if (tracksParent) {
+    if (parent.signal.aborted) {
+      onParentAbort();
+    } else {
+      parent.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
   }
 
   const ctx = __createContext(controller);
   const cancel = (reason = new __contextCancelledError()) => {
-    parent.signal.removeEventListener("abort", onParentAbort);
+    if (tracksParent) {
+      parent.signal.removeEventListener("abort", onParentAbort);
+    }
     if (!controller.signal.aborted) controller.abort(reason);
   };
 
@@ -531,48 +755,83 @@ const __send = (ch, value, name) => ({ op: "send", channel: ch, value, name });
 const __otherwise = (name = "default") => ({ op: "default", name });
 const __operation = (run, name) => ({ op: "operation", run, name });
 
-const __shuffledIndices = (length) => {
-  const indices = Array.from({ length }, (_, i) => i);
-  for (let i = length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [indices[i], indices[j]] = [indices[j], indices[i]];
+const __shuffleInPlace = (values) => {
+  for (let index = values.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(Math.random() * (index + 1));
+    const swap = values[index];
+    values[index] = values[swapIndex];
+    values[swapIndex] = swap;
   }
-  return indices;
 };
 
 const __select = async (cases, ctx = __background()) => {
   if (ctx.signal.aborted) throw __createAbortError(ctx.signal);
-  if (cases.length === 0) {
+  const count = cases.length;
+  if (count === 0) {
     throw new RangeError("select requires at least one case");
   }
 
-  const defaultIndices = cases
-    .map((item, index) => item.op === "default" ? index : -1)
-    .filter((index) => index >= 0);
-  if (defaultIndices.length > 1) {
-    throw new RangeError("select accepts at most one default case");
-  }
-  const defaultIndex = defaultIndices[0] ?? -1;
-  const channelIndices = cases
-    .map((item, i) => ({ item, i }))
-    .filter(({ item }) => item.op === "receive" || item.op === "send")
-    .map(({ i }) => i);
-  const randomChannelOrder = __shuffledIndices(channelIndices.length).map((j) => channelIndices[j]);
+  let defaultIndex = -1;
+  let firstChannelIndex = -1;
+  let secondChannelIndex = -1;
+  let channelIndices;
+  let channelCount = 0;
 
-  for (const index of randomChannelOrder) {
+  for (let index = 0; index < count; index += 1) {
+    const item = cases[index];
+    if (item.op === "default") {
+      if (defaultIndex >= 0) {
+        throw new RangeError("select accepts at most one default case");
+      }
+      defaultIndex = index;
+    } else if (item.op === "receive" || item.op === "send") {
+      channelCount += 1;
+      if (channelCount === 1) {
+        firstChannelIndex = index;
+      } else if (channelCount === 2) {
+        secondChannelIndex = index;
+      } else {
+        if (channelIndices === undefined) {
+          channelIndices = [firstChannelIndex, secondChannelIndex];
+        }
+        channelIndices.push(index);
+      }
+    }
+  }
+
+  const tryReady = (index) => {
     const item = cases[index];
     if (item.op === "receive") {
       const result = item.channel.tryReceive();
       if (result) {
         return { index, case: item, op: item.op, name: item.name, value: result.value, ok: result.ok };
       }
-    } else if (item.op === "send") {
+      return undefined;
+    }
+    if (item.op === "send") {
       if (item.channel.closed) {
         throw new __channelClosedError();
       }
       if (item.channel.trySend(item.value)) {
         return { index, case: item, op: item.op, name: item.name, ok: true };
       }
+    }
+    return undefined;
+  };
+
+  if (channelCount === 1) {
+    const ready = tryReady(firstChannelIndex);
+    if (ready) return ready;
+  } else if (channelCount === 2) {
+    const first = Math.random() < 0.5 ? firstChannelIndex : secondChannelIndex;
+    const second = first === firstChannelIndex ? secondChannelIndex : firstChannelIndex;
+    const ready = tryReady(first) ?? tryReady(second);
+    if (ready) return ready;
+  } else if (channelCount > 2) {
+    __shuffleInPlace(channelIndices);
+    for (const index of channelIndices) {
+      const ready = tryReady(index);
+      if (ready) return ready;
     }
   }
 
@@ -581,20 +840,29 @@ const __select = async (cases, ctx = __background()) => {
     return { index: defaultIndex, case: item, op: item.op, name: item.name, ok: true };
   }
 
-  const contenders = cases
-    .map((item, i) => ({ item, i }))
-    .filter(({ item }) => item.op !== "default");
-  const randomOrder = __shuffledIndices(contenders.length).map((j) => contenders[j].i);
-  const selectId = Symbol("coroutines.select");
+  let randomOrder;
+  if (count === 1) {
+    randomOrder = [0];
+  } else {
+    randomOrder = [];
+    for (let index = 0; index < count; index += 1) {
+      if (cases[index].op !== "default") randomOrder.push(index);
+    }
+    __shuffleInPlace(randomOrder);
+  }
+
+  const isBackgroundContext = ctx === __background();
   let settled = false;
   let winnerIndex = -1;
   const cleanupFns = [];
-  const operationControllers = new Map();
+  let operationStarts;
+  let registration;
 
   const abortLosingOperations = (reason) => {
-    for (const [index, controller] of operationControllers) {
-      if (index !== winnerIndex && !controller.signal.aborted) {
-        controller.abort(reason);
+    if (operationStarts === undefined) return;
+    for (const entry of operationStarts) {
+      if (entry.index !== winnerIndex && !entry.controller.signal.aborted) {
+        entry.controller.abort(reason);
       }
     }
   };
@@ -619,28 +887,32 @@ const __select = async (cases, ctx = __background()) => {
         return true;
       };
 
-      const registration = {
-        id: selectId,
-        isSettled: () => settled,
-        settle: (outcome) => settle({
-          index: outcome.index,
-          case: outcome.caseRef,
-          op: outcome.op,
-          name: outcome.name,
-          value: outcome.value,
-          ok: outcome.ok,
-        }),
-        reject: (error) => rejectSelection(error),
+      const getRegistration = () => {
+        if (registration === undefined) {
+          registration = {
+            id: Symbol("coroutines.select"),
+            isSettled: () => settled,
+            settle: (outcome) => settle({
+              index: outcome.index,
+              case: outcome.caseRef,
+              op: outcome.op,
+              name: outcome.name,
+              value: outcome.value,
+              ok: outcome.ok,
+            }),
+            reject: (error) => rejectSelection(error),
+          };
+        }
+        return registration;
       };
 
-      const onContextAbort = () => {
-        rejectSelection(__createAbortError(ctx.signal));
-      };
-
-      ctx.signal.addEventListener("abort", onContextAbort, { once: true });
-      cleanupFns.push(() => ctx.signal.removeEventListener("abort", onContextAbort));
-
-      const operationStarts = [];
+      if (!isBackgroundContext) {
+        const onContextAbort = () => {
+          rejectSelection(__createAbortError(ctx.signal));
+        };
+        ctx.signal.addEventListener("abort", onContextAbort, { once: true });
+        cleanupFns.push(() => ctx.signal.removeEventListener("abort", onContextAbort));
+      }
 
       for (const index of randomOrder) {
         if (settled) break;
@@ -648,10 +920,12 @@ const __select = async (cases, ctx = __background()) => {
         const item = cases[index];
         if (item.op === "operation") {
           const controller = new AbortController();
-          operationControllers.set(index, controller);
+          if (operationStarts === undefined) operationStarts = [];
           operationStarts.push({ index, item, controller });
           continue;
         }
+
+        if (item.op !== "receive" && item.op !== "send") continue;
 
         const internals = item.channel[__channelInternals];
         if (!internals) {
@@ -660,62 +934,66 @@ const __select = async (cases, ctx = __background()) => {
         }
 
         const meta = { index, caseRef: item, name: item.name };
+        const activeRegistration = getRegistration();
         const unregister =
           item.op === "receive"
-            ? internals.registerSelectReceive(registration, meta)
-            : internals.registerSelectSend(item.value, registration, meta);
+            ? internals.registerSelectReceive(activeRegistration, meta)
+            : internals.registerSelectSend(item.value, activeRegistration, meta);
 
         cleanupFns.push(unregister);
       }
 
       if (settled) return;
 
-      void Promise.resolve().then(() => {
-        if (settled) {
-          return;
-        }
-        if (ctx.signal.aborted) {
-          rejectSelection(__createAbortError(ctx.signal));
-          return;
-        }
+      if (operationStarts !== undefined && operationStarts.length > 0) {
+        const starts = operationStarts;
+        void Promise.resolve().then(() => {
+          if (settled) {
+            return;
+          }
+          if (ctx.signal.aborted) {
+            rejectSelection(__createAbortError(ctx.signal));
+            return;
+          }
 
-        const startedOperations = operationStarts.map(({ index, item, controller }) => {
-          try {
-            return {
-              index,
-              item,
-              promise: Promise.resolve(item.run(controller.signal)),
-            };
-          } catch (error) {
-            return {
-              index,
-              item,
-              promise: Promise.reject(error),
-            };
+          const startedOperations = starts.map(({ index, item, controller }) => {
+            try {
+              return {
+                index,
+                item,
+                promise: Promise.resolve(item.run(controller.signal)),
+              };
+            } catch (error) {
+              return {
+                index,
+                item,
+                promise: Promise.reject(error),
+              };
+            }
+          });
+
+          for (const { index, item, promise } of startedOperations) {
+            void promise.then(
+              (value) => {
+                settle({
+                  index,
+                  case: item,
+                  op: item.op,
+                  name: item.name,
+                  value,
+                  ok: true,
+                });
+              },
+              (error) => {
+                rejectSelection(
+                  error instanceof Error ? error : new Error(error ? String(error) : "select operation failed"),
+                  index
+                );
+              }
+            );
           }
         });
-
-        for (const { index, item, promise } of startedOperations) {
-          promise.then(
-            (value) => {
-              settle({
-                index,
-                case: item,
-                op: item.op,
-                name: item.name,
-                value,
-                ok: true,
-              });
-            },
-            (error) => {
-              rejectSelection(
-                error instanceof Error ? error : new Error(error ? String(error) : "select operation failed"),
-                index
-              );
-            }
-          );
-        }
-      });
+      }
     });
   } finally {
     while (cleanupFns.length > 0) {

@@ -39,13 +39,13 @@ Reports are written to `bench/results/` (`bench-<timestamp>.{json,md}` and
 
 | Group | Benchmark |
 | --- | --- |
-| `channel` | Unbuffered handoff, buffered send/receive (capacity 64), synchronous `trySend`/`tryReceive` |
-| `select` | Two ready receive cases, one async `operation` case, default-only branch |
+| `channel` | Unbuffered handoff, buffered send/receive (capacity 64), synchronous `trySend`/`tryReceive`, buffered burst fill/drain (capacity 65536) |
+| `select` | Two ready receive cases, single ready receive case, one async `operation` case, default-only branch |
 | `semaphore` | Uncontended acquire/release, contended (capacity 4, 16 callers) |
 | `waitGroup` | `add` / `wait` / `done` cycle |
 | `event` | `clear` / `wait` / `set` cycle |
 | `barrier` | 4 participants per generation |
-| `group` | Spawn + wait for sync children, bounded steady state, bounded queued batch (fixed 4096-child batches) |
+| `group` | Spawn + wait for sync children, bounded steady state, bounded queued batches (fixed 4096-child and 32768-child batches) |
 | `context` | `withCancel` creation + cancellation with one abort listener |
 | `pipeline` | Three-step main-thread chain |
 

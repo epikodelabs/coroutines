@@ -85,6 +85,31 @@ function registerChannelBenchmarks(): void {
       }
     },
   });
+
+  bench({
+    group: 'channel',
+    name: 'buffered burst fill/drain (capacity 65536)',
+    unit: 'message',
+    note: 'fills and drains the whole buffer per batch; sensitive to queue shift cost',
+    initialOps: 65536,
+    maxOps: 4_000_000,
+    fn: (ops) => {
+      const capacity = 65536;
+      const ch = channel<number>(capacity);
+      let remaining = ops;
+      while (remaining > 0) {
+        const size = Math.min(remaining, capacity);
+        remaining -= size;
+        for (let i = 0; i < size; i += 1) {
+          if (!ch.trySend(i)) throw new Error('trySend rejected a buffered value');
+        }
+        for (let i = 0; i < size; i += 1) {
+          const result = ch.tryReceive();
+          if (!result?.ok) throw new Error('tryReceive missed a buffered value');
+        }
+      }
+    },
+  });
 }
 
 function registerSelectBenchmarks(): void {
@@ -102,6 +127,25 @@ function registerSelectBenchmarks(): void {
         const target = i % 2 === 0 ? even : odd;
         target.trySend(i);
         const result = await select<number>([receive(even, 'even'), receive(odd, 'odd')]);
+        if (result.value !== undefined) total += result.value;
+      }
+
+      if (total < 0) throw new Error('unreachable');
+    },
+  });
+
+  bench({
+    group: 'select',
+    name: 'single ready receive case',
+    unit: 'select',
+    initialOps: 1024,
+    fn: async (ops) => {
+      const ch = channel<number>(1);
+      let total = 0;
+
+      for (let i = 0; i < ops; i += 1) {
+        ch.trySend(i);
+        const result = await select<number>([receive(ch, 'only')]);
         if (result.value !== undefined) total += result.value;
       }
 
@@ -289,6 +333,32 @@ function registerGroupBenchmarks(): void {
     maxOps: 2_000_000,
     fn: async (ops) => {
       const batchSize = 4096;
+      let remaining = ops;
+      while (remaining > 0) {
+        const size = Math.min(remaining, batchSize);
+        remaining -= size;
+        const work = group({ concurrency: 8 });
+        const pending = new Array<Promise<void>>(size);
+        for (let i = 0; i < size; i += 1) {
+          pending[i] = work.spawn(async () => {
+            await Promise.resolve();
+          });
+        }
+        await work.wait();
+        await Promise.all(pending);
+      }
+    },
+  });
+
+  bench({
+    group: 'group',
+    name: 'bounded queued batch 32768 (concurrency 8)',
+    unit: 'child',
+    note: 'large upfront queue; exposed quadratic Array.shift cost before the queue refactor',
+    initialOps: 32768,
+    maxOps: 4_000_000,
+    fn: async (ops) => {
+      const batchSize = 32768;
       let remaining = ops;
       while (remaining > 0) {
         const size = Math.min(remaining, batchSize);

@@ -1,4 +1,5 @@
 import { createAbortError } from "./context";
+import { Queue } from "./queue";
 import type {
     ChannelSelectInternals,
     SelectCaseMeta,
@@ -43,6 +44,9 @@ type WaitingReceiver<T> = {
     registration: SelectRegistration<T>;
     meta: SelectCaseMeta;
   };
+  prev?: WaitingReceiver<T> | null;
+  next?: WaitingReceiver<T> | null;
+  linked?: boolean;
 };
 
 type WaitingSender<T> = {
@@ -55,6 +59,9 @@ type WaitingSender<T> = {
     registration: SelectRegistration<T>;
     meta: SelectCaseMeta;
   };
+  prev?: WaitingSender<T> | null;
+  next?: WaitingSender<T> | null;
+  linked?: boolean;
 };
 
 type SelectableChannel<T> = Channel<T> & {
@@ -99,10 +106,15 @@ export function channel<T>(capacity = 0): Channel<T> {
     throw new RangeError("channel capacity must be a non-negative integer");
   }
 
-  const buffer: T[] = [];
-  const receivers: WaitingReceiver<T>[] = [];
-  const senders: WaitingSender<T>[] = [];
+  const buffer = new Queue<T>();
   let isClosed = false;
+
+  let receiverHead: WaitingReceiver<T> | null = null;
+  let receiverTail: WaitingReceiver<T> | null = null;
+  let receiverCount = 0;
+  let senderHead: WaitingSender<T> | null = null;
+  let senderTail: WaitingSender<T> | null = null;
+  let senderCount = 0;
 
   const cleanupReceiver = (receiver: WaitingReceiver<T>) => {
     if (receiver.signal && receiver.abort) {
@@ -116,15 +128,89 @@ export function channel<T>(capacity = 0): Channel<T> {
     }
   };
 
+  const pushReceiver = (receiver: WaitingReceiver<T>): void => {
+    receiver.prev = receiverTail;
+    receiver.next = null;
+    receiver.linked = true;
+    if (receiverTail) {
+      receiverTail.next = receiver;
+    } else {
+      receiverHead = receiver;
+    }
+    receiverTail = receiver;
+    receiverCount += 1;
+  };
+
+  const unlinkReceiver = (receiver: WaitingReceiver<T>): void => {
+    if (!receiver.linked) return;
+    receiver.linked = false;
+    if (receiver.prev) {
+      receiver.prev.next = receiver.next;
+    } else {
+      receiverHead = receiver.next ?? null;
+    }
+    if (receiver.next) {
+      receiver.next.prev = receiver.prev;
+    } else {
+      receiverTail = receiver.prev ?? null;
+    }
+    receiver.prev = null;
+    receiver.next = null;
+    receiverCount -= 1;
+  };
+
+  const shiftReceiver = (): WaitingReceiver<T> | undefined => {
+    const receiver = receiverHead;
+    if (!receiver) return undefined;
+    unlinkReceiver(receiver);
+    return receiver;
+  };
+
+  const pushSender = (sender: WaitingSender<T>): void => {
+    sender.prev = senderTail;
+    sender.next = null;
+    sender.linked = true;
+    if (senderTail) {
+      senderTail.next = sender;
+    } else {
+      senderHead = sender;
+    }
+    senderTail = sender;
+    senderCount += 1;
+  };
+
+  const unlinkSender = (sender: WaitingSender<T>): void => {
+    if (!sender.linked) return;
+    sender.linked = false;
+    if (sender.prev) {
+      sender.prev.next = sender.next;
+    } else {
+      senderHead = sender.next ?? null;
+    }
+    if (sender.next) {
+      sender.next.prev = sender.prev;
+    } else {
+      senderTail = sender.prev ?? null;
+    }
+    sender.prev = null;
+    sender.next = null;
+    senderCount -= 1;
+  };
+
+  const shiftSender = (): WaitingSender<T> | undefined => {
+    const sender = senderHead;
+    if (!sender) return undefined;
+    unlinkSender(sender);
+    return sender;
+  };
+
   const removeReceiver = (receiver: WaitingReceiver<T>) => {
-    const index = receivers.indexOf(receiver);
-    if (index >= 0) receivers.splice(index, 1);
+    unlinkReceiver(receiver);
     cleanupReceiver(receiver);
   };
 
   const removeSender = (sender: WaitingSender<T>) => {
-    const index = senders.indexOf(sender);
-    if (index >= 0) senders.splice(index, 1);
+    unlinkSender(sender);
     cleanupSender(sender);
   };
 
@@ -180,27 +266,29 @@ export function channel<T>(capacity = 0): Channel<T> {
     value: T,
     senderSelectId?: symbol
   ): boolean => {
-    for (let index = 0; index < receivers.length; index++) {
-      const receiver = receivers[index];
+    let receiver = receiverHead;
+    while (receiver) {
+      const next = receiver.next ?? null;
       const receiverSelectId = receiver.select?.registration.id;
 
       if (receiver.select?.registration.isSettled()) {
-        receivers.splice(index, 1);
+        unlinkReceiver(receiver);
         cleanupReceiver(receiver);
-        index--;
+        receiver = next;
         continue;
       }
 
       if (senderSelectId && receiverSelectId === senderSelectId) {
+        receiver = next;
         continue;
       }
 
-      receivers.splice(index, 1);
+      unlinkReceiver(receiver);
       cleanupReceiver(receiver);
 
       if (receiver.select) {
         if (!settleSelectedReceive(receiver, { ok: true, value })) {
-          index--;
+          receiver = next;
           continue;
         }
       } else {
@@ -222,27 +310,29 @@ export function channel<T>(capacity = 0): Channel<T> {
   const tryAcquireFromWaitingSender = (
     receiverSelectId?: symbol
   ): ReceiveResult<T> | undefined => {
-    for (let index = 0; index < senders.length; index++) {
-      const sender = senders[index];
+    let sender = senderHead;
+    while (sender) {
+      const next = sender.next ?? null;
       const senderSelectId = sender.select?.registration.id;
 
       if (sender.select?.registration.isSettled()) {
-        senders.splice(index, 1);
+        unlinkSender(sender);
         cleanupSender(sender);
-        index--;
+        sender = next;
         continue;
       }
 
       if (receiverSelectId && senderSelectId === receiverSelectId) {
+        sender = next;
         continue;
       }
 
-      senders.splice(index, 1);
+      unlinkSender(sender);
       cleanupSender(sender);
 
       if (sender.select) {
         if (!settleSelectedSend(sender)) {
-          index--;
+          sender = next;
           continue;
         }
       } else {
@@ -263,22 +353,23 @@ export function channel<T>(capacity = 0): Channel<T> {
    * Moves the next waiting sender into the channel buffer when space is available.
    */
   const tryBufferWaitingSender = (): boolean => {
-    for (let index = 0; index < senders.length; index++) {
-      const sender = senders[index];
+    let sender = senderHead;
+    while (sender) {
+      const next = sender.next ?? null;
 
       if (sender.select?.registration.isSettled()) {
-        senders.splice(index, 1);
+        unlinkSender(sender);
         cleanupSender(sender);
-        index--;
+        sender = next;
         continue;
       }
 
-      senders.splice(index, 1);
+      unlinkSender(sender);
       cleanupSender(sender);
 
       if (sender.select) {
         if (!settleSelectedSend(sender)) {
-          index--;
+          sender = next;
           continue;
         }
       } else {
@@ -296,27 +387,29 @@ export function channel<T>(capacity = 0): Channel<T> {
    * Pairs queued senders with queued receivers while preserving select atomicity.
    */
   const tryPairWaitingSenderToReceiver = (): boolean => {
-    for (let index = 0; index < senders.length; index++) {
-      const sender = senders[index];
+    let sender = senderHead;
+    while (sender) {
+      const next = sender.next ?? null;
       const senderSelectId = sender.select?.registration.id;
 
       if (sender.select?.registration.isSettled()) {
-        senders.splice(index, 1);
+        unlinkSender(sender);
         cleanupSender(sender);
-        index--;
+        sender = next;
         continue;
       }
 
       if (!tryDispatchToWaitingReceiver(sender.value, senderSelectId)) {
+        sender = next;
         continue;
       }
 
-      senders.splice(index, 1);
+      unlinkSender(sender);
       cleanupSender(sender);
 
       if (sender.select) {
         if (!settleSelectedSend(sender)) {
-          index--;
+          sender = next;
           continue;
         }
       } else {
@@ -333,8 +426,8 @@ export function channel<T>(capacity = 0): Channel<T> {
    * Advances queued senders after a receive frees space or a receiver becomes available.
    */
   const flushSenders = () => {
-    while (senders.length > 0) {
-      if (receivers.length > 0) {
+    while (senderCount > 0) {
+      if (receiverCount > 0) {
         if (!tryPairWaitingSenderToReceiver()) {
           break;
         }
@@ -374,9 +467,69 @@ export function channel<T>(capacity = 0): Channel<T> {
         };
         signal.addEventListener("abort", sender.abort, { once: true });
       }
-      senders.push(sender);
+      pushSender(sender);
     });
   };
+
+  const waitForReceiver = (signal?: AbortSignal): Promise<ReceiveResult<T>> =>
+    new Promise<ReceiveResult<T>>((resolve, reject) => {
+      const receiver: WaitingReceiver<T> = { resolve, reject, signal };
+      if (signal) {
+        receiver.abort = () => {
+          removeReceiver(receiver);
+          reject(createAbortError(signal));
+        };
+        signal.addEventListener("abort", receiver.abort, { once: true });
+      }
+      pushReceiver(receiver);
+    });
+
+  const receive = (signal?: AbortSignal): Promise<ReceiveResult<T>> => {
+    if (buffer.length > 0) {
+      const value = buffer.shift()!;
+      flushSenders();
+      return Promise.resolve({ ok: true, value });
+    }
+
+    const matchedSender = tryAcquireFromWaitingSender();
+    if (matchedSender) {
+      return Promise.resolve(matchedSender);
+    }
+
+    if (isClosed) {
+      return Promise.resolve({ ok: false, value: undefined });
+    }
+
+    if (signal?.aborted) return Promise.reject(createAbortError(signal));
+
+    return waitForReceiver(signal);
+  };
+
+  // Buffered channels keep an async body so a blocked receive yields one
+  // extra microtask, letting producers fill the buffer; unbuffered handoff
+  // stays on the direct promise path to avoid promise adoption overhead.
+  const receiveBuffered = async (signal?: AbortSignal): Promise<ReceiveResult<T>> => {
+    if (buffer.length > 0) {
+      const value = buffer.shift()!;
+      flushSenders();
+      return { ok: true, value };
+    }
+
+    const matchedSender = tryAcquireFromWaitingSender();
+    if (matchedSender) {
+      return matchedSender;
+    }
+
+    if (isClosed) {
+      return { ok: false, value: undefined };
+    }
+
+    if (signal?.aborted) throw createAbortError(signal);
+
+    return waitForReceiver(signal);
+  };
+
+  const receiveForCapacity = capacity === 0 ? receive : receiveBuffered;
 
   const instance: SelectableChannel<T> = {
     get capacity() {
@@ -389,36 +542,7 @@ export function channel<T>(capacity = 0): Channel<T> {
       return isClosed;
     },
     send,
-    async receive(signal?: AbortSignal): Promise<ReceiveResult<T>> {
-      if (buffer.length > 0) {
-        const value = buffer.shift()!;
-        flushSenders();
-        return { ok: true, value };
-      }
-
-      const matchedSender = tryAcquireFromWaitingSender();
-      if (matchedSender) {
-        return matchedSender;
-      }
-
-      if (isClosed) {
-        return { ok: false, value: undefined };
-      }
-
-      if (signal?.aborted) return Promise.reject(createAbortError(signal));
-
-      return new Promise<ReceiveResult<T>>((resolve, reject) => {
-        const receiver: WaitingReceiver<T> = { resolve, reject, signal };
-        if (signal) {
-          receiver.abort = () => {
-            removeReceiver(receiver);
-            reject(createAbortError(signal));
-          };
-          signal.addEventListener("abort", receiver.abort, { once: true });
-        }
-        receivers.push(receiver);
-      });
-    },
+    receive: receiveForCapacity,
     trySend(value: T) {
       if (isClosed) return false;
       if (tryDispatchToWaitingReceiver(value)) {
@@ -447,8 +571,8 @@ export function channel<T>(capacity = 0): Channel<T> {
       if (isClosed) return;
       isClosed = true;
 
-      while (receivers.length > 0) {
-        const receiver = receivers.shift()!;
+      while (receiverHead) {
+        const receiver = shiftReceiver()!;
         cleanupReceiver(receiver);
         if (receiver.select) {
           settleSelectedReceive(receiver, { ok: false, value: undefined });
@@ -457,8 +581,8 @@ export function channel<T>(capacity = 0): Channel<T> {
         }
       }
 
-      while (senders.length > 0) {
-        const sender = senders.shift()!;
+      while (senderHead) {
+        const sender = shiftSender()!;
         cleanupSender(sender);
         const error = new ChannelClosedError();
         if (sender.select) {
@@ -493,7 +617,7 @@ export function channel<T>(capacity = 0): Channel<T> {
           reject: () => {},
           select: { registration, meta },
         };
-        receivers.push(receiver);
+        pushReceiver(receiver);
 
         // Reconcile against any sender that may already be waiting. Public
         // select normally catches this in its fast path, but the internal hook
@@ -522,7 +646,7 @@ export function channel<T>(capacity = 0): Channel<T> {
           reject: () => {},
           select: { registration, meta },
         };
-        senders.push(sender);
+        pushSender(sender);
 
         // Reconcile immediately with a compatible receiver or available buffer
         // capacity instead of relying on some later channel operation to flush.

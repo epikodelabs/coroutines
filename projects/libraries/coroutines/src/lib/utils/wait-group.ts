@@ -1,4 +1,5 @@
 import { createAbortError } from "./context";
+import { Queue } from "./queue";
 
 /**
  * Dynamic completion counter for concurrent work.
@@ -56,7 +57,7 @@ type Waiter = {
  */
 export function waitGroup(): WaitGroup {
   let count = 0;
-  const waiters: Waiter[] = [];
+  const waiters = new Queue<Waiter>();
 
   const cleanup = (waiter: Waiter): void => {
     if (waiter.signal && waiter.abort) {
@@ -65,7 +66,7 @@ export function waitGroup(): WaitGroup {
   };
 
   const releaseWaiters = (): void => {
-    const completed = waiters.splice(0, waiters.length);
+    const completed = waiters.drain();
     for (const waiter of completed) {
       cleanup(waiter);
       waiter.resolve();
@@ -105,12 +106,10 @@ export function waitGroup(): WaitGroup {
 
       if (signal) {
         waiter.abort = () => {
-          const index = waiters.indexOf(waiter);
-          if (index < 0) {
+          if (!waiters.remove(waiter)) {
             return;
           }
 
-          waiters.splice(index, 1);
           cleanup(waiter);
           reject(createAbortError(signal));
         };

@@ -1,4 +1,5 @@
 import { createAbortError } from "./context";
+import { Queue } from "./queue";
 
 /**
  * Releases one semaphore permit.
@@ -58,13 +59,10 @@ export function semaphore(capacity: number): Semaphore {
   }
 
   let available = capacity;
-  const waiters: Waiter[] = [];
+  const waiters = new Queue<Waiter>();
 
   const removeWaiter = (waiter: Waiter): void => {
-    const index = waiters.indexOf(waiter);
-    if (index >= 0) {
-      waiters.splice(index, 1);
-    }
+    waiters.remove(waiter);
     if (waiter.signal && waiter.abort) {
       waiter.signal.removeEventListener("abort", waiter.abort);
     }
