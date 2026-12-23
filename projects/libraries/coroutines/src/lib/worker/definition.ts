@@ -1,5 +1,7 @@
 import type { Coroutine, Executor, ExecutorOptions } from "./types";
 import { createTaskRunner } from "./runner";
+import type { MessageCodec } from "../utils/codec";
+import { validateMessageCodec } from "../utils/codec";
 
 /**
  * Internal record backing a public `Coroutine` definition.
@@ -26,7 +28,7 @@ export type DefinitionInternals = {
   generateWorkerScript: (
     main: Function,
     functions: Function[],
-    config?: { helpers?: string[] },
+    config?: { helpers?: string[]; codec?: MessageCodec },
   ) => string;
 };
 
@@ -75,11 +77,21 @@ export function createDefinitionExecutor<T, R>(
     );
   }
 
+  const codec = options.codec === undefined ? undefined : validateMessageCodec(options.codec);
+  const config =
+    internals.helpers.length > 0 || codec !== undefined
+      ? {
+          helpers: internals.helpers.length > 0 ? internals.helpers : undefined,
+          codec,
+        }
+      : undefined;
+
   return createTaskRunner<T, R>({
     name: internals.name,
     maxWorkers: options.maxWorkers,
     idleTimeout: options.idleTimeout,
-    config: internals.helpers.length > 0 ? { helpers: internals.helpers } : undefined,
+    codec,
+    config,
     main: internals.main,
     functions: internals.functions,
     generateWorkerScript: internals.generateWorkerScript,

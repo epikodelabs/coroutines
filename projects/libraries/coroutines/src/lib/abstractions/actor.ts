@@ -15,6 +15,8 @@ import {
     withTimeout,
 } from "../utils";
 import { acquireBlobUrl, releaseBlobUrl } from "../worker/blob";
+import type { MessageCodec } from "../utils/codec";
+import { decodeWithCodec, encodeWithCodec, validateMessageCodec } from "../utils/codec";
 import type { WorkerProtocolMessage } from "../worker/messages";
 import { createModuleWorker } from "../worker/module";
 import { buildActorWorkerRuntime } from "../worker/runtimes";
@@ -241,6 +243,8 @@ const toRequestRejection = (
   return new Error(text);
 };
 
+const actorCodecs = new WeakMap<Actor, MessageCodec>();
+
 function postActorResponse(
   sourceActor: Actor,
   worker: Worker,
@@ -252,7 +256,17 @@ function postActorResponse(
   }
 
   try {
-    worker.postMessage(message);
+    const codec = actorCodecs.get(sourceActor);
+    if (codec) {
+      const encoded = encodeWithCodec(codec, message);
+      if (encoded.transfer.length > 0) {
+        worker.postMessage(encoded.payload, encoded.transfer);
+      } else {
+        worker.postMessage(encoded.payload);
+      }
+    } else {
+      worker.postMessage(message);
+    }
     return true;
   } catch (error) {
     console.warn("Actor request response transport failed:", error);
@@ -412,12 +426,14 @@ function createActor<S = any, Q = any, D = any, FromMain = any>(
 
   const functionHelpers = helpers.filter((h): h is Function => typeof h === "function");
   const stringHelpers = helpers.filter((h): h is string => typeof h === "string");
+  const codec = options.codec === undefined ? undefined : validateMessageCodec(options.codec);
 
   const workerScript = buildWorkerScript({
     helpers: [ACTOR_CONCURRENCY_RUNTIME, ...stringHelpers],
     main: behavior as any,
     functions: functionHelpers,
-    runtime: buildActorWorkerRuntime(capacity),
+    runtime: buildActorWorkerRuntime(capacity, codec !== undefined),
+    codec,
   });
 
   const blobUrl = acquireBlobUrl(workerScript);
@@ -499,7 +515,16 @@ function createActor<S = any, Q = any, D = any, FromMain = any>(
     const envelope = message as WorkerProtocolMessage;
     envelope.workerId = actorWorkerId;
     envelope.taskId = actorTaskId;
-    target.postMessage(envelope);
+    if (codec) {
+      const encoded = encodeWithCodec(codec, envelope);
+      if (encoded.transfer.length > 0) {
+        target.postMessage(encoded.payload, encoded.transfer);
+      } else {
+        target.postMessage(encoded.payload);
+      }
+    } else {
+      target.postMessage(envelope);
+    }
   };
 
   const shutdown = (
@@ -546,7 +571,7 @@ function createActor<S = any, Q = any, D = any, FromMain = any>(
         finishShutdown = null;
         running = false;
         rejectPendingRequests(exit.reason === "error" ? exit.error : ACTOR_STOPPED_ERROR_MESSAGE);
-        activeWorker.removeEventListener("message", handleMessage);
+        activeWorker.removeEventListener("message", handleWorkerMessage);
         activeWorker.removeEventListener("error", handleError);
         activeWorker.terminate();
         if (worker === activeWorker) {
@@ -632,6 +657,23 @@ function createActor<S = any, Q = any, D = any, FromMain = any>(
     }
   };
 
+  function handleWorkerMessage(event: MessageEvent<WorkerProtocolMessage>): void {
+    if (!codec) {
+      handleMessage(event);
+      return;
+    }
+
+    let decoded: WorkerProtocolMessage;
+    try {
+      decoded = decodeWithCodec<WorkerProtocolMessage>(codec, event.data);
+    } catch (error) {
+      failActor(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+
+    handleMessage({ data: decoded } as MessageEvent<WorkerProtocolMessage>);
+  }
+
   const handleError = (event: ErrorEvent) => {
     if (!running) {
       return;
@@ -664,8 +706,9 @@ function createActor<S = any, Q = any, D = any, FromMain = any>(
   };
 
   actorRef = actor;
+  if (codec) actorCodecs.set(actor, codec);
 
-  worker.addEventListener("message", handleMessage);
+  worker.addEventListener("message", handleWorkerMessage);
   worker.addEventListener("error", handleError);
 
   try {
@@ -675,7 +718,7 @@ function createActor<S = any, Q = any, D = any, FromMain = any>(
       type: "init",
     });
   } catch (error) {
-    worker.removeEventListener("message", handleMessage);
+    worker.removeEventListener("message", handleWorkerMessage);
     worker.removeEventListener("error", handleError);
     worker.terminate();
     worker = null;

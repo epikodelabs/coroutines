@@ -36,7 +36,8 @@ function createCoroutineDefinition<T, R>(
         helpers: workerConfig?.helpers,
         main: task,
         functions: dependencies,
-        runtime: buildCoroutineWorkerRuntime(),
+        runtime: buildCoroutineWorkerRuntime(workerConfig?.codec !== undefined),
+        codec: workerConfig?.codec,
       }),
   });
 }

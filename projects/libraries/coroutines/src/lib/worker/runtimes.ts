@@ -30,11 +30,20 @@ const __serializeWorkerError = (error) => {
  *
  * Used by `coroutine()` and `compose()`.
  */
-export const buildCoroutineWorkerRuntime = (): string => `
+export const buildCoroutineWorkerRuntime = (withCodec = false): string => `
 ${workerErrorSerializerSnippet("coroutine(task, __MISSING__)")}
+${withCodec ? `const __postEncodedMessage = (message, passthroughTransfer) => {
+  const encoded = __messageCodecEncode(message, passthroughTransfer);
+  if (encoded.transfer.length > 0) {
+    postMessage(encoded.payload, encoded.transfer);
+  } else {
+    postMessage(encoded.payload);
+  }
+};` : ""}
 
 onmessage = async (event) => {
-  const { workerId, taskId, payload, type } = event.data;
+  const incoming = ${withCodec ? "__messageCodecDecode(event.data)" : "event.data"};
+  const { workerId, taskId, payload, type } = incoming;
 
   if (type !== 'task') {
     return;
@@ -47,16 +56,16 @@ onmessage = async (event) => {
       result.__transferResult === true &&
       Array.isArray(result.transfer)
     ) {
-      postMessage(
-        { workerId, taskId, payload: result.value, type: 'response' },
-        result.transfer,
-      );
+      const response = { workerId, taskId, payload: result.value, type: 'response' };
+      ${withCodec ? "__postEncodedMessage(response, result.transfer);" : "postMessage(response, result.transfer);"}
     } else {
-      postMessage({ workerId, taskId, payload: result, type: 'response' });
+      const response = { workerId, taskId, payload: result, type: 'response' };
+      ${withCodec ? "__postEncodedMessage(response);" : "postMessage(response);"}
     }
   } catch (error) {
     const message = __serializeWorkerError(error);
-    postMessage({ workerId, taskId, error: message, type: 'error' });
+    const response = { workerId, taskId, error: message, type: 'error' };
+    ${withCodec ? "__postEncodedMessage(response);" : "postMessage(response);"}
   }
 };`;
 
@@ -67,7 +76,7 @@ onmessage = async (event) => {
  * and `stop` messages. Uses `__concurrency` helpers injected
  * by the build script.
  */
-export const buildActorWorkerRuntime = (mailboxCapacity?: number): string => `
+export const buildActorWorkerRuntime = (mailboxCapacity?: number, withCodec = false): string => `
 ${workerErrorSerializerSnippet("actor(name, behavior, initialState, __MISSING__)")}
 
 const __pendingWorkerRequests = new Map();
@@ -81,8 +90,13 @@ const __rejectPendingWorkerRequests = (error) => {
   }
 };
 
-const __postToMain = (message) => {
-  postMessage(message);
+const __postToMain = (message, passthroughTransfer) => {
+  ${withCodec ? `const encoded = __messageCodecEncode(message, passthroughTransfer);
+  if (encoded.transfer.length > 0) {
+    postMessage(encoded.payload, encoded.transfer);
+  } else {
+    postMessage(encoded.payload);
+  }` : "postMessage(message);"}
 };
 
 const __createRequestId = (taskId) => {
@@ -299,7 +313,8 @@ const __runBehaviorLoop = async (workerId, taskId) => {
 };
 
 onmessage = (event) => {
-  const { workerId, taskId, payload, type, requestId, error, topic, drain } = event.data;
+  const incoming = ${withCodec ? "__messageCodecDecode(event.data)" : "event.data"};
+  const { workerId, taskId, payload, type, requestId, error, topic, drain } = incoming;
 
   if (
     type !== "init" &&

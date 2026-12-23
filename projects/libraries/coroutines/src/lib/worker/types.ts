@@ -1,4 +1,5 @@
 import type { TaskRunControl } from "../utils/transfer";
+import type { MessageCodec } from "../utils/codec";
 
 declare const __coroutineBrand: unique symbol;
 
@@ -58,6 +59,8 @@ export type ExecutorOptions = {
   readonly maxWorkers?: number;
   /** Terminates workers that stay idle longer than this many milliseconds. */
   readonly idleTimeout?: number;
+  /** Optional message codec applied to every worker protocol message. */
+  readonly codec?: MessageCodec;
 };
 
 /**
@@ -83,6 +86,8 @@ export type ActorExit =
 export type ActorOptions = {
   /** Maximum number of messages allowed to wait behind the currently executing behavior. Omit for the legacy unbounded mailbox. */
   readonly capacity?: number;
+  /** Optional message codec applied to every worker protocol message. */
+  readonly codec?: MessageCodec;
 };
 
 /**

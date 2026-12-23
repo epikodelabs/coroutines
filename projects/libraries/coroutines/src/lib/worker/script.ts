@@ -1,4 +1,5 @@
 import type { DefinitionInternals } from "./definition";
+import type { MessageCodec } from "../utils/codec";
 
 /**
  * Internal bootstrap required by transpiled async/generator code inside worker
@@ -89,10 +90,101 @@ const joinScriptSections = (sections: string[]): string =>
     .filter((section) => section.length > 0)
     .join("\n\n");
 
+const buildWorkerCodecSections = (
+  codec?: MessageCodec,
+): { importSection: string; bootstrap: string } => {
+  if (!codec) {
+    return { importSection: "", bootstrap: "" };
+  }
+
+  const worker = codec.worker;
+  const raw = worker?.raw === true;
+  let importSection = "";
+  let encodeRef: string;
+  let decodeRef: string;
+  let serializedFunctions = "";
+
+  if (worker) {
+    const moduleUrl =
+      worker.module ??
+      `data:text/javascript;charset=utf-8,${encodeURIComponent(worker.source ?? "")}`;
+    importSection = `import * as __messageCodecModule from ${JSON.stringify(moduleUrl)};`;
+    encodeRef = `__messageCodecModule[${JSON.stringify(worker.encode ?? "encode")}]`;
+    decodeRef = `__messageCodecModule[${JSON.stringify(worker.decode ?? "decode")}]`;
+  } else {
+    encodeRef = "__messageCodecRawEncode";
+    decodeRef = "__messageCodecRawDecode";
+    serializedFunctions = [
+      `const __messageCodecRawEncode = (${serializeFunction(codec.encode)});`,
+      `const __messageCodecRawDecode = (${serializeFunction(codec.decode)});`,
+    ].join("\n");
+  }
+
+  const moduleCheck = worker
+    ? `if (typeof ${encodeRef} !== "function" || typeof ${decodeRef} !== "function") {
+  throw new TypeError("Message codec worker module must export encode and decode functions.");
+}`
+    : "";
+
+  const bootstrap = [
+    serializedFunctions,
+    moduleCheck,
+    `const __messageCodecIsRaw = ${raw ? "true" : "false"};
+const __messageCodecPassthrough = ${codec.passthroughTransfer === true ? "true" : "false"};
+const __messageCodecEncode = (message, passthroughTransfer) => {
+  const encoded = ${encodeRef}(message);
+  let payload;
+  let transfer;
+  if (__messageCodecIsRaw) {
+    payload = encoded;
+    transfer = [];
+    if (payload instanceof ArrayBuffer) {
+      transfer = [payload];
+    } else if (ArrayBuffer.isView(payload)) {
+      const buffer = payload.buffer;
+      if (
+        buffer instanceof ArrayBuffer &&
+        payload.byteOffset === 0 &&
+        payload.byteLength === buffer.byteLength
+      ) {
+        transfer = [buffer];
+      }
+    }
+  } else {
+    if (
+      !encoded ||
+      typeof encoded !== "object" ||
+      !Object.prototype.hasOwnProperty.call(encoded, "payload")
+    ) {
+      throw new TypeError("Message codec encode() must return { payload }.");
+    }
+    payload = encoded.payload;
+    transfer = Array.isArray(encoded.transfer) ? encoded.transfer.slice() : [];
+  }
+  if (
+    transfer.length === 0 &&
+    __messageCodecPassthrough &&
+    passthroughTransfer &&
+    passthroughTransfer.length > 0
+  ) {
+    transfer = passthroughTransfer.slice();
+  }
+  return { payload, transfer };
+};
+const __messageCodecDecode = (payload) => ${decodeRef}(payload);`,
+  ]
+    .filter((section) => section.length > 0)
+    .join("\n");
+
+  return { importSection, bootstrap };
+};
+
 /**
  * Builds a worker script from:
+ * - an optional worker codec module import
  * - internal async bootstrap
  * - user-supplied helper snippets
+ * - codec encode/decode bootstrap
  * - serialized helper functions
  * - the main task function
  * - the runtime wrapper
@@ -106,12 +198,15 @@ export function buildWorkerScript({
   main,
   functions,
   runtime,
+  codec,
 }: {
   helpers?: string[];
   main: Function;
   functions: Function[];
   runtime: string;
+  codec?: MessageCodec;
 }): string {
+  const { importSection, bootstrap: codecBootstrap } = buildWorkerCodecSections(codec);
   const helperSections = [ASYNC_WORKER_BOOTSTRAP, TRANSFER_WORKER_BOOTSTRAP, ...(helpers || [])];
   const dependencySection = functions
     .map((fn, index) => serializeDependencyFunction(fn, index))
@@ -119,7 +214,9 @@ export function buildWorkerScript({
   const mainSection = `const __mainTask = ${serializeFunction(main)};`;
 
   return joinScriptSections([
+    importSection,
     ...helperSections,
+    codecBootstrap,
     dependencySection,
     mainSection,
     runtime,

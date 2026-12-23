@@ -1,4 +1,5 @@
 import { buildCoroutineWorkerRuntime } from "../worker/runtimes";
+import type { MessageCodec } from "../utils/codec";
 import { buildWorkerScript, serializeScript } from "../worker/script";
 import { getDefinition, isCoroutineDefinition, registerDefinition } from "../worker/definition";
 import type { DefinitionInternals } from "../worker/definition";
@@ -52,7 +53,7 @@ async function composedCoroutineMain(data: any, utils: any): Promise<any> {
 function mergeCoroutineScripts(scripts: Coroutine[]): {
   main: Function;
   helpers: string[];
-  generateScript: (main: Function, helpers?: string[]) => string;
+  generateScript: (main: Function, helpers?: string[], codec?: MessageCodec) => string;
 } {
   // Nested composes are flattened into their leaf definitions: a composed
   // definition's main reads a `globalThis.__composeStages` registry that is
@@ -93,7 +94,7 @@ ${depsSection ? '  ' + depsSection.replace(/\n/g, '\n  ') + '\n' : ''}  return (
     .map((_, i) => `__stage${i}`)
     .join(", ")}];`;
 
-  const generateScript = (task: Function, taskHelpers?: string[]) => {
+  const generateScript = (task: Function, taskHelpers?: string[], codec?: MessageCodec) => {
     const allHelpers = Array.from(
       new Set([...(taskHelpers || []), ...helpers])
     );
@@ -101,7 +102,8 @@ ${depsSection ? '  ' + depsSection.replace(/\n/g, '\n  ') + '\n' : ''}  return (
       helpers: [stageBodies, stageRegistry, ...allHelpers],
       main: task,
       functions: [],
-      runtime: buildCoroutineWorkerRuntime(),
+      runtime: buildCoroutineWorkerRuntime(codec !== undefined),
+      codec,
     });
   };
 
@@ -145,6 +147,6 @@ export function compose<T = any, R = any>(
     name: "compose",
     stages: scripts,
     generateWorkerScript: (task, _dependencies, workerConfig) =>
-      merged.generateScript(task, workerConfig?.helpers),
+      merged.generateScript(task, workerConfig?.helpers, workerConfig?.codec),
   });
 }

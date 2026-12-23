@@ -1,5 +1,6 @@
 export * from "./barrier";
 export * from "./channel";
+export type { EncodedMessage, MessageCodec, WorkerCodecModule } from "./codec";
 export * from "./context";
 export * from "./event";
 export * from "./group";

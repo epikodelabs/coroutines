@@ -168,6 +168,42 @@ After a successful post, the sender no longer owns a transferred object such as 
 
 Coroutine and actor workers are native ES module workers. Absolute dynamic imports work normally inside worker code; use an absolute URL rather than a relative import from an inline serialized coroutine.
 
+## Message codecs
+
+Workers use structured clone by default. Applications can opt in per executor
+or actor by supplying a `MessageCodec`; the library has no codec dependency
+and never chooses a representation itself:
+
+```ts
+import type { MessageCodec } from "@epikodelabs/coroutines";
+
+const jsonCodec: MessageCodec = {
+  name: "json",
+  encode(message) {
+    return { payload: JSON.stringify(message) };
+  },
+  decode(payload) {
+    return JSON.parse(payload as string);
+  },
+};
+
+const pool = group();
+const hash = pool.executor(task, { codec: jsonCodec });
+const counter = actor("counter", behavior, 0, { codec: jsonCodec });
+```
+
+The codec encodes and decodes every worker protocol message on both ends, so
+both sides must use the same codec. Self-contained `encode`/`decode` functions
+are serialized into generated workers. A codec that closes over module imports
+(such as `@epikodelabs/jargon`) can instead describe how workers load it:
+`worker: { module: absoluteModuleUrl }` or `worker: { source: moduleSource }`,
+with optional export names and `raw: true` when the module's `encode` returns a
+binary value such as `Uint8Array` (owned buffers are transferred
+automatically). Returning `transfer` from `encode()` moves binary frames
+without copying; set `passthroughTransfer: true` to forward caller transfer
+lists when the codec does not produce its own. Actor-to-actor bus messages are
+decoded on the main thread and re-encoded for each target actor's codec.
+
 ## Read next
 
 - [Concepts](https://github.com/epikodelabs/coroutines/blob/main/docs/CONCEPTS.md) explains ownership boundaries and how to choose between neighboring primitives.

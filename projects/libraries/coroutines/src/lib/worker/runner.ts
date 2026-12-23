@@ -7,10 +7,13 @@ import { RunnerClosedError } from "./types";
 import { generateTaskId } from "./utils";
 import { createAbortError } from "../utils/context";
 import type { TaskRunControl } from "../utils/transfer";
+import type { MessageCodec } from "../utils/codec";
+import { decodeWithCodec, encodeWithCodec } from "../utils/codec";
 import { normalizeTaskRunControl } from "./control";
 
 export type WorkerScriptConfig = {
   helpers?: string[];
+  codec?: MessageCodec;
 };
 
 export type TaskRunnerOptions = {
@@ -18,6 +21,7 @@ export type TaskRunnerOptions = {
   maxWorkers?: number;
   /** Terminates workers that stay idle longer than this many milliseconds. */
   idleTimeout?: number;
+  codec?: MessageCodec;
   config?: WorkerScriptConfig;
   main: Function;
   functions: Function[];
@@ -42,6 +46,7 @@ export function createTaskRunner<T, R>({
   name,
   maxWorkers,
   idleTimeout,
+  codec,
   config,
   main,
   functions,
@@ -242,7 +247,19 @@ export function createTaskRunner<T, R>({
   const createWorker = (): Worker => {
     const workerId = ++nextWorkerId;
     const worker = createModuleWorker(getWorkerScriptUrl());
-    const messageHandler = createDefaultMessageHandler(pendingMessages);
+    const baseMessageHandler = createDefaultMessageHandler(pendingMessages);
+    const messageHandler = codec
+      ? (event: MessageEvent<WorkerProtocolMessage>) => {
+          let decoded: WorkerProtocolMessage;
+          try {
+            decoded = decodeWithCodec<WorkerProtocolMessage>(codec, event.data);
+          } catch (error) {
+            retireWorker(worker, toError(error, `${name} message codec decode failed`));
+            return;
+          }
+          baseMessageHandler({ data: decoded } as MessageEvent<WorkerProtocolMessage>);
+        }
+      : baseMessageHandler;
     const errorHandler = (event: ErrorEvent) => {
       const error =
         event.error instanceof Error
@@ -399,10 +416,17 @@ export function createTaskRunner<T, R>({
       signal?.addEventListener("abort", onAbort, { once: true });
 
       try {
-        worker.postMessage(
-          { workerId, taskId, payload: data, type: "task" },
-          transferables,
-        );
+        const message = { workerId, taskId, payload: data, type: "task" };
+        if (codec) {
+          const encoded = encodeWithCodec(codec, message, transferables);
+          if (encoded.transfer.length > 0) {
+            worker.postMessage(encoded.payload, encoded.transfer);
+          } else {
+            worker.postMessage(encoded.payload);
+          }
+        } else {
+          worker.postMessage(message, transferables);
+        }
       } catch (error) {
         pendingMessages.delete(taskId);
         finishReject(toError(error, `${name} worker postMessage failed`));
