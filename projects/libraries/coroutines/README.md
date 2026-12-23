@@ -204,6 +204,53 @@ without copying; set `passthroughTransfer: true` to forward caller transfer
 lists when the codec does not produce its own. Actor-to-actor bus messages are
 decoded on the main thread and re-encoded for each target actor's codec.
 
+### Using Jargon
+
+`@epikodelabs/jargon` is a drop-in binary codec: the application supplies the
+adapter and the URL/source workers load it from. Coroutines itself never
+imports Jargon.
+
+```ts
+import { decode, encode } from "@epikodelabs/jargon";
+import type { EncodedMessage, MessageCodec } from "@epikodelabs/coroutines";
+
+// Vite-style asset URL. Any absolute URL the worker can import works; with a
+// bundler that supports raw imports you can also pass
+// worker: { source: jargonSource, raw: true }.
+import jargonModuleUrl from "@epikodelabs/jargon?url";
+
+const jargonCodec: MessageCodec = {
+  name: "jargon",
+  encode(message): EncodedMessage {
+    const frame = encode(message as Record<string, unknown>);
+    const owned =
+      frame.byteOffset === 0 && frame.byteLength === frame.buffer.byteLength
+        ? frame
+        : frame.slice();
+    return { payload: owned, transfer: [owned.buffer as ArrayBuffer] };
+  },
+  decode(payload) {
+    if (!(payload instanceof ArrayBuffer || ArrayBuffer.isView(payload))) {
+      throw new TypeError("Expected a Jargon binary frame");
+    }
+    return decode(payload as Uint8Array | ArrayBuffer);
+  },
+  worker: { module: jargonModuleUrl, raw: true },
+};
+
+const pool = group();
+const hash = pool.executor(task, { codec: jargonCodec });
+const counter = actor("counter", behavior, 0, { codec: jargonCodec });
+```
+
+`raw: true` tells generated workers that Jargon's module exports raw
+`encode`/`decode` functions, where `encode` returns a `Uint8Array` rather than
+an `EncodedMessage`; owned frame buffers are transferred automatically. The
+main-thread `encode` returns the owned frame buffer in `transfer` so crossing
+the worker boundary does not copy it. See
+[`codec.spec.ts`](./src/tests/codec.spec.ts) for runnable self-contained and
+raw-module codec tests.
+
 ## Read next
 
 - [Concepts](https://github.com/epikodelabs/coroutines/blob/main/docs/CONCEPTS.md) explains ownership boundaries and how to choose between neighboring primitives.
