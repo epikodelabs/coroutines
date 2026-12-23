@@ -136,17 +136,19 @@ const __createWorkerUtils = (workerId, taskId) => {
 };
 
 const __actorMailboxCapacity = ${mailboxCapacity === undefined ? "undefined" : mailboxCapacity};
-const __actorMailbox = __actorMailboxCapacity === undefined
-  ? __concurrency.channel()
-  : __concurrency.channel(__actorMailboxCapacity);
+// The unbounded mode uses a buffered channel with an effectively unlimited
+// capacity so queued messages are admitted synchronously via trySend instead
+// of allocating a pending-sender promise per message.
+const __actorChannelCapacity = __actorMailboxCapacity === undefined
+  ? 9007199254740991
+  : __actorMailboxCapacity;
+const __actorMailbox = __concurrency.channel(__actorChannelCapacity);
 
 // Bus notifications live in their own stream so the behavior loop can always
 // answer request envelopes from the mailbox, while a suspended behavior's
 // listen() consumes notifications directly. A message is delivered exactly
 // once: either to a waiting listen() or as the next behavior invocation.
-const __actorInbox = __actorMailboxCapacity === undefined
-  ? __concurrency.channel()
-  : __concurrency.channel(__actorMailboxCapacity);
+const __actorInbox = __concurrency.channel(__actorChannelCapacity);
 
 const __enqueueActorInboxMessage = (value) => {
   if (__actorStopping) {
@@ -155,23 +157,24 @@ const __enqueueActorInboxMessage = (value) => {
     return false;
   }
 
-  if (__actorMailboxCapacity === undefined) {
-    __actorInbox.send(value).catch((error) => {
-      console.warn("Actor worker failed to enqueue inbox message", error);
-    });
-    return true;
-  }
-
   if (__actorInbox.trySend(value)) {
     return true;
   }
 
-  __postToMain({
-    workerId: __workerId,
-    taskId: __actorId,
-    type: "overflow",
+  if (__actorMailboxCapacity !== undefined) {
+    __postToMain({
+      workerId: __workerId,
+      taskId: __actorId,
+      type: "overflow",
+    });
+    return false;
+  }
+
+  // Fallback for a closed unbounded inbox (races with stopping).
+  __actorInbox.send(value).catch((error) => {
+    console.warn("Actor worker failed to enqueue inbox message", error);
   });
-  return false;
+  return true;
 };
 
 const __enqueueActorRequest = (value, requestId) => {
@@ -189,24 +192,25 @@ const __enqueueActorRequest = (value, requestId) => {
     return;
   }
 
-  if (__actorMailboxCapacity === undefined) {
-    __actorMailbox.send(value).catch((error) => {
-      console.warn("Actor worker failed to enqueue message", error);
-    });
-    return;
-  }
-
   if (__actorMailbox.trySend(value)) {
     return;
   }
 
-  __postToMain({
-    workerId: __workerId,
-    taskId: __actorId,
-    requestId,
-    type: "error",
-    error: "Actor mailbox capacity exceeded",
-    errorName: "ActorMailboxOverflowError",
+  if (__actorMailboxCapacity !== undefined) {
+    __postToMain({
+      workerId: __workerId,
+      taskId: __actorId,
+      requestId,
+      type: "error",
+      error: "Actor mailbox capacity exceeded",
+      errorName: "ActorMailboxOverflowError",
+    });
+    return;
+  }
+
+  // Fallback for a closed unbounded mailbox (races with stopping).
+  __actorMailbox.send(value).catch((error) => {
+    console.warn("Actor worker failed to enqueue message", error);
   });
 };
 
@@ -255,7 +259,10 @@ const __runBehaviorLoop = async (workerId, taskId) => {
     __replyValue = undefined;
 
     try {
-      const result = await __mainTask(msg, __actorState, utils);
+      const outcome = __mainTask(msg, __actorState, utils);
+      // Synchronous behaviors keep draining queued messages in the same task
+      // instead of paying an await microtask per message.
+      const result = outcome && typeof outcome.then === "function" ? await outcome : outcome;
       __actorState = result;
 
       if (replyId) {
@@ -291,7 +298,7 @@ const __runBehaviorLoop = async (workerId, taskId) => {
   __postToMain({ workerId, taskId, type: "stopped" });
 };
 
-onmessage = async (event) => {
+onmessage = (event) => {
   const { workerId, taskId, payload, type, requestId, error, topic, drain } = event.data;
 
   if (

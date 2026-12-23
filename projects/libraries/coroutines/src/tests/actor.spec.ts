@@ -944,6 +944,43 @@ idescribe("actor", () => {
     await main.outbox.stop(a);
   });
 
+  it("should swallow sync main inbox subscriber failures and keep delivering", async () => {
+    const seen: string[] = [];
+
+    async function behavior(msg: any, state: number, utils: any) {
+      if (msg.kind === "actor-bus" && msg.topic === "ping") {
+        utils.outbox.send("main", "reply", "pong");
+      }
+      return state;
+    }
+
+    (globalThis as any).currentMainTask = behavior;
+
+    const warn = spyOn(console, "warn");
+    const a = actor(nextActorName(), behavior, 0);
+    const unsubscribeThrowing = main.inbox.subscribe((message: ActorBusMessage<any>) => {
+      if (message.to === "main") {
+        throw new Error("sync subscriber failed");
+      }
+    });
+    const unsubscribeHealthy = main.inbox.subscribe((message: ActorBusMessage<any>) => {
+      if (message.to === "main") {
+        seen.push(message.payload);
+      }
+    });
+
+    main.outbox.send(a, "ping", undefined);
+    await pause();
+
+    expect(seen).toEqual(["pong"]);
+    expect(warn).toHaveBeenCalled();
+    expect(warn.calls.mostRecent().args[0]).toBe("Actor bus subscriber failed:");
+
+    unsubscribeThrowing();
+    unsubscribeHealthy();
+    await main.outbox.stop(a);
+  });
+
   it("should reject worker requests with multiple targets", async () => {
     async function behavior(msg: any, state: number, utils: any) {
       if (msg.kind === "actor-bus" && msg.topic === "go") {

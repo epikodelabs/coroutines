@@ -1,12 +1,14 @@
 {
   "name": "coroutines",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "scripts": {
     "ng": "ng",
     "start": "ng serve app1",
     "build": "ng build app1 && ng build coroutines && node scripts/copy-package-assets.mjs",
     "build:app": "ng build app1",
     "build:lib": "ng build coroutines && node scripts/copy-package-assets.mjs",
+    "bench": "node bench/run.mjs",
+    "bench:headed": "node bench/run.mjs --headed",
     "watch": "ng build app1 --watch --configuration development",
     "test": "ng test app1",
     "test:app": "ng test app1",
@@ -31,7 +33,9 @@
     "@angular/compiler-cli": "^22.0.0",
     "@epikodelabs/testify": "^1.0.63",
     "@types/jasmine": "^6.0.0",
+    "esbuild": "^0.28.2",
     "ng-packagr": "^22.0.0",
+    "playwright": "^1.66.1",
     "prettier": "^3.8.1",
     "typescript": "~6.0.2"
   }

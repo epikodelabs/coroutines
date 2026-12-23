@@ -48,6 +48,7 @@ const actorBusRegistrationsById = new Map<string, ActorBusRegistration>();
 const actorBusRegistrationsByActor = new Map<Actor, ActorBusRegistration>();
 const actorBusDirectListeners = new Map<string, Set<ActorBusHandler>>();
 const actorBusListeners = new Set<ActorBusHandler>();
+let actorBusListenersSnapshot: ActorBusHandler[] | null = null;
 const actorInternalsMap = new WeakMap<Actor, ActorInternals>();
 
 export function registerActorRequestHandler<Q = any, D = any>(
@@ -71,13 +72,14 @@ export function createActorBusMessage<T = any>(
   payload: T,
   options?: { from?: string; to?: ActorBusTarget }
 ): ActorBusMessage<T> {
-  return {
+  const message: ActorBusMessage<T> = {
     kind: "actor-bus",
     topic,
     payload,
-    from: options?.from,
-    to: options?.to,
   };
+  if (options?.from !== undefined) message.from = options.from;
+  if (options?.to !== undefined) message.to = options.to;
+  return message;
 }
 
 export function isActorBusMessage<T = any>(
@@ -140,17 +142,58 @@ const deliverActorBusMessage = (
   }
 };
 
-const notifyActorBusSubscribers = (message: ActorBusMessage): void => {
-  const directHandlers = message.to
-    ? normalizeActorBusTargets(message.to)
-        .flatMap((name) => [...(actorBusDirectListeners.get(name) ?? [])])
-    : [];
-  const handlers = [...actorBusListeners, ...directHandlers];
+const getActorBusListenersSnapshot = (): readonly ActorBusHandler[] => {
+  if (actorBusListenersSnapshot === null) {
+    actorBusListenersSnapshot = Array.from(actorBusListeners);
+  }
+  return actorBusListenersSnapshot;
+};
 
-  for (const handler of handlers) {
-    Promise.resolve(handler(message)).catch((error) => {
+/**
+ * Calls one bus subscriber without allocating a promise for synchronous
+ * handlers. Sync throws and async rejections are both reported through the
+ * same warning path so one failing subscriber cannot break delivery.
+ */
+const invokeActorBusHandler = (
+  handler: ActorBusHandler,
+  message: ActorBusMessage,
+): void => {
+  let result: void | Promise<void>;
+  try {
+    result = handler(message);
+  } catch (error) {
+    warnAsyncActorBusFailure("Actor bus subscriber", error);
+    return;
+  }
+
+  if (result && typeof (result as PromiseLike<void>).then === "function") {
+    void Promise.resolve(result).catch((error) => {
       warnAsyncActorBusFailure("Actor bus subscriber", error);
     });
+  }
+};
+
+const notifyActorBusSubscribers = (message: ActorBusMessage): void => {
+  const globalHandlers = getActorBusListenersSnapshot();
+  if (globalHandlers.length === 0 && actorBusDirectListeners.size === 0) {
+    return;
+  }
+
+  for (const handler of globalHandlers) {
+    invokeActorBusHandler(handler, message);
+  }
+
+  if (actorBusDirectListeners.size === 0 || message.to === undefined) {
+    return;
+  }
+
+  const targetNames = typeof message.to === "string" ? [message.to] : message.to;
+  for (const name of targetNames) {
+    const handlers = actorBusDirectListeners.get(name);
+    if (!handlers || handlers.size === 0) continue;
+    for (const handler of handlers) {
+      invokeActorBusHandler(handler, message);
+    }
   }
 };
 
@@ -187,13 +230,31 @@ export function registerActorBusTarget(
 export function clearActorBusListeners(): void {
   actorBusDirectListeners.clear();
   actorBusListeners.clear();
+  actorBusListenersSnapshot = null;
   actorRequestHandlers.clear();
+}
+
+function deliverActorBusBroadcast(
+  message: ActorBusMessage,
+  includeSelf: boolean | undefined,
+): void {
+  for (const registration of actorBusRegistrationsById.values()) {
+    if (
+      message.from &&
+      !includeSelf &&
+      registration.name === message.from
+    ) {
+      continue;
+    }
+    deliverActorBusMessage(registration.actor, message);
+  }
 }
 
 export function dispatchActorBusMessage<T = any>(
   message: ActorBusMessage<T>,
   options?: { fromActor?: Actor; includeSelf?: boolean },
 ): void {
+  let routedMessage: ActorBusMessage = message;
   const from =
     message.from ??
     (options?.fromActor
@@ -201,17 +262,48 @@ export function dispatchActorBusMessage<T = any>(
         options.fromActor.name
       : undefined);
 
-  const routedMessage =
-    from && message.from !== from ? { ...message, from } : message;
+  if (from !== undefined && message.from !== from) {
+    if (message.from === undefined && Object.isExtensible(message)) {
+      message.from = from;
+    } else {
+      routedMessage = { ...message, from };
+    }
+  }
 
   notifyActorBusSubscribers(routedMessage);
 
-  const targets = normalizeActorBusTargets(routedMessage.to);
-  if (targets.length > 0) {
-    const seen = new Set<string>();
-    for (const target of targets) {
-      if (seen.has(target)) continue;
-      seen.add(target);
+  const to = routedMessage.to;
+  if (to === undefined) {
+    deliverActorBusBroadcast(routedMessage, options?.includeSelf);
+    return;
+  }
+
+  if (typeof to === "string") {
+    const registration = actorBusRegistrationsById.get(to);
+    if (registration) {
+      deliverActorBusMessage(registration.actor, routedMessage);
+    }
+    return;
+  }
+
+  const length = to.length;
+  if (length === 0) {
+    deliverActorBusBroadcast(routedMessage, options?.includeSelf);
+    return;
+  }
+
+  if (length === 1) {
+    const registration = actorBusRegistrationsById.get(to[0]);
+    if (registration) {
+      deliverActorBusMessage(registration.actor, routedMessage);
+    }
+    return;
+  }
+
+  if (length <= 16) {
+    for (let index = 0; index < length; index += 1) {
+      const target = to[index];
+      if (to.indexOf(target) !== index) continue;
       const registration = actorBusRegistrationsById.get(target);
       if (registration) {
         deliverActorBusMessage(registration.actor, routedMessage);
@@ -220,15 +312,15 @@ export function dispatchActorBusMessage<T = any>(
     return;
   }
 
-  for (const registration of actorBusRegistrationsById.values()) {
-    if (
-      routedMessage.from &&
-      !options?.includeSelf &&
-      registration.name === routedMessage.from
-    ) {
-      continue;
+  const seen = new Set<string>();
+  for (let index = 0; index < length; index += 1) {
+    const target = to[index];
+    if (seen.has(target)) continue;
+    seen.add(target);
+    const registration = actorBusRegistrationsById.get(target);
+    if (registration) {
+      deliverActorBusMessage(registration.actor, routedMessage);
     }
-    deliverActorBusMessage(registration.actor, routedMessage);
   }
 }
 
@@ -236,5 +328,12 @@ export const subscribeActorBus = (
   handler: ActorBusHandler,
 ): (() => void) => {
   actorBusListeners.add(handler);
-  return () => actorBusListeners.delete(handler);
+  actorBusListenersSnapshot = null;
+  return () => {
+    const removed = actorBusListeners.delete(handler);
+    if (removed) {
+      actorBusListenersSnapshot = null;
+    }
+    return removed;
+  };
 };

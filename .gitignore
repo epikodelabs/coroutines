@@ -30,6 +30,7 @@ yarn-error.log
 .history/*
 
 # Miscellaneous
+/bench/results
 /.angular/cache
 .sass-cache/
 /connect.lock

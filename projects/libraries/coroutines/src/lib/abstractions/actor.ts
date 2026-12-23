@@ -494,12 +494,12 @@ function createActor<S = any, Q = any, D = any, FromMain = any>(
 
   const postToWorker = (
     target: Worker,
-    message: Omit<WorkerProtocolMessage, "workerId">
+    message: Omit<WorkerProtocolMessage, "workerId" | "taskId">
   ) => {
-    target.postMessage({
-      workerId: actorWorkerId,
-      ...message,
-    });
+    const envelope = message as WorkerProtocolMessage;
+    envelope.workerId = actorWorkerId;
+    envelope.taskId = actorTaskId;
+    target.postMessage(envelope);
   };
 
   const shutdown = (
@@ -568,7 +568,6 @@ function createActor<S = any, Q = any, D = any, FromMain = any>(
 
       try {
         postToWorker(activeWorker, {
-          taskId: actorTaskId,
           type: "stop",
           drain: options?.drain === true,
         });
@@ -671,7 +670,6 @@ function createActor<S = any, Q = any, D = any, FromMain = any>(
 
   try {
     postToWorker(worker, {
-      taskId: actorTaskId,
       payload: initialState,
       mailboxCapacity: capacity,
       type: "init",
@@ -701,7 +699,6 @@ function createActor<S = any, Q = any, D = any, FromMain = any>(
 
       try {
         postToWorker(worker, {
-          taskId: actorTaskId,
           payload: msg,
           type: "notify",
         });
@@ -734,7 +731,6 @@ function createActor<S = any, Q = any, D = any, FromMain = any>(
 
         try {
           postToWorker(worker!, {
-            taskId: actorTaskId,
             // Behaviors always receive bus envelopes, regardless of whether a
             // message arrived as a one-way send or a request.  Keeping this
             // shape consistent is what lets a behavior branch on `kind` and
